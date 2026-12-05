@@ -192,6 +192,7 @@ namespace DS4WinWPF.DS4Forms.ViewModels
 
             if (found != null)
             {
+                found.DetachDeviceEvents();
                 _colListLocker.EnterWriteLock();
                 controllerCol.Remove(found);
                 controllerDict.Remove(found.DevIndex);
@@ -248,6 +249,69 @@ namespace DS4WinWPF.DS4Forms.ViewModels
             }
         }
 
+        /// <summary>
+        /// Representa los valores visuales derivados del nivel y estado de carga del mando.
+        /// </summary>
+        public readonly struct BatteryVisualInfo
+        {
+            public BatteryVisualInfo(string percentText, double fillWidth, string fillColor,
+                bool isCharging, bool isLow, string toolTip)
+            {
+                PercentText = percentText;
+                FillWidth = fillWidth;
+                FillColor = fillColor;
+                IsCharging = isCharging;
+                IsLow = isLow;
+                ToolTip = toolTip;
+            }
+
+            public string PercentText { get; }
+            public double FillWidth { get; }
+            public string FillColor { get; }
+            public bool IsCharging { get; }
+            public bool IsLow { get; }
+            public string ToolTip { get; }
+        }
+
+        public const double BATTERY_BAR_MAX_FILL_WIDTH = 20.0;
+        public const string BATTERY_COLOR_HIGH = "#FF22C55E";
+        public const string BATTERY_COLOR_MEDIUM = "#FFF59E0B";
+        public const string BATTERY_COLOR_LOW = "#FFEF4444";
+
+        /// <summary>
+        /// Calcula ancho, color, texto limpio y tooltip del medidor visual de batería de forma determinista y thread-safe.
+        /// </summary>
+        public static BatteryVisualInfo ComputeBatteryVisuals(int battery, bool charging, ConnectionType connectionType)
+        {
+            int level = Math.Clamp(battery, 0, 100);
+            double fillWidth = level == 0
+                ? 0.0
+                : Math.Max(2.0, Math.Round((level / 100.0) * BATTERY_BAR_MAX_FILL_WIDTH, 1));
+
+            string fillColor = level <= 20
+                ? BATTERY_COLOR_LOW
+                : (level <= 50 ? BATTERY_COLOR_MEDIUM : BATTERY_COLOR_HIGH);
+
+            string connLabel = connectionType switch
+            {
+                ConnectionType.USB => "USB",
+                ConnectionType.SONYWA => "Adaptador Sony",
+                _ => "Bluetooth",
+            };
+
+            string statusText = charging
+                ? (level >= 100 ? "Carga completa" : "Cargando")
+                : (level <= 20 ? "Batería baja" : "En batería");
+
+            return new BatteryVisualInfo(
+                percentText: $"{level}%",
+                fillWidth: fillWidth,
+                fillColor: fillColor,
+                isCharging: charging,
+                isLow: level <= 20 && !charging,
+                toolTip: $"{level}% — {statusText} ({connLabel})");
+        }
+
         public string BatteryState
         {
             get
@@ -257,6 +321,53 @@ namespace DS4WinWPF.DS4Forms.ViewModels
             }
         }
         public event EventHandler BatteryStateChanged;
+
+        public string BatteryPercentText => ComputeBatteryVisuals(device.Battery, device.Charging, device.ConnectionType).PercentText;
+        public event EventHandler BatteryPercentTextChanged;
+
+        public double BatteryFillWidth => ComputeBatteryVisuals(device.Battery, device.Charging, device.ConnectionType).FillWidth;
+        public event EventHandler BatteryFillWidthChanged;
+
+        public string BatteryFillColor => ComputeBatteryVisuals(device.Battery, device.Charging, device.ConnectionType).FillColor;
+        public event EventHandler BatteryFillColorChanged;
+
+        public bool IsBatteryCharging => device.Charging;
+        public event EventHandler IsBatteryChargingChanged;
+
+        public bool IsBatteryLow => ComputeBatteryVisuals(device.Battery, device.Charging, device.ConnectionType).IsLow;
+        public event EventHandler IsBatteryLowChanged;
+
+        public string BatteryToolTip => ComputeBatteryVisuals(device.Battery, device.Charging, device.ConnectionType).ToolTip;
+        public event EventHandler BatteryToolTipChanged;
+
+        private void OnDeviceBatteryStateChanged(object sender, EventArgs e)
+        {
+            BatteryStateChanged?.Invoke(this, e);
+            BatteryPercentTextChanged?.Invoke(this, e);
+            BatteryFillWidthChanged?.Invoke(this, e);
+            BatteryFillColorChanged?.Invoke(this, e);
+            IsBatteryChargingChanged?.Invoke(this, e);
+            IsBatteryLowChanged?.Invoke(this, e);
+            BatteryToolTipChanged?.Invoke(this, e);
+        }
+
+        private void OnDeviceMacAddressChanged(object sender, EventArgs e)
+        {
+            IdTextChanged?.Invoke(this, e);
+        }
+
+        /// <summary>
+        /// Libera las suscripciones de eventos del dispositivo al retirarlo de la lista.
+        /// </summary>
+        public void DetachDeviceEvents()
+        {
+            if (device != null)
+            {
+                device.BatteryChanged -= OnDeviceBatteryStateChanged;
+                device.ChargingChanged -= OnDeviceBatteryStateChanged;
+                device.MacAddressChanged -= OnDeviceMacAddressChanged;
+            }
+        }
 
         public int SelectedIndex
         {
@@ -382,9 +493,9 @@ namespace DS4WinWPF.DS4Forms.ViewModels
             ProfileList collection)
         {
             this.device = device;
-            device.BatteryChanged += (sender, e) => BatteryStateChanged?.Invoke(this, e);
-            device.ChargingChanged += (sender, e) => BatteryStateChanged?.Invoke(this, e);
-            device.MacAddressChanged += (sender, e) => IdTextChanged?.Invoke(this, e);
+            device.BatteryChanged += OnDeviceBatteryStateChanged;
+            device.ChargingChanged += OnDeviceBatteryStateChanged;
+            device.MacAddressChanged += OnDeviceMacAddressChanged;
             this.devIndex = devIndex;
             this.selectedProfile = profile;
             profileListHolder = collection;

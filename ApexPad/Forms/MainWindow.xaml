@@ -76,7 +76,7 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn x:Name="exclusiveColumn" Header="Ex" Width="50">
+                                <GridViewColumn x:Name="exclusiveColumn" Header="Ex" Width="44">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <StackPanel Width="{Binding ElementName=exclusiveColumn, Path=Width}">
@@ -86,13 +86,60 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn x:Name="batteryColumn" Header="{lex:Loc Battery}" Width="60">
+                                <GridViewColumn x:Name="batteryColumn" Header="{lex:Loc Battery}" Width="96">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
-                                            <StackPanel Width="{Binding ElementName=batteryColumn, Path=Width}">
-                                                <Label Content="{Binding BatteryState, Mode=OneWay}" HorizontalAlignment="Center">
-                                                </Label>
-                                            </StackPanel>
+                                            <Grid Width="{Binding ElementName=batteryColumn, Path=Width}"
+                                                  ToolTip="{Binding BatteryToolTip, Mode=OneWay}">
+                                                <StackPanel Orientation="Horizontal"
+                                                            HorizontalAlignment="Center"
+                                                            VerticalAlignment="Center"
+                                                            SnapsToDevicePixels="True">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,4,0">
+                                                        <Border Width="26" Height="13"
+                                                                CornerRadius="2.5"
+                                                                BorderThickness="1"
+                                                                BorderBrush="{DynamicResource ForegroundColor}"
+                                                                Background="#26808080"
+                                                                Padding="2"
+                                                                SnapsToDevicePixels="True">
+                                                            <Border HorizontalAlignment="Left"
+                                                                    Width="{Binding BatteryFillWidth, Mode=OneWay}"
+                                                                    CornerRadius="1"
+                                                                    Background="{Binding BatteryFillColor, Mode=OneWay}" />
+                                                        </Border>
+                                                        <Border Width="2.5" Height="6"
+                                                                CornerRadius="0,1,1,0"
+                                                                Background="{DynamicResource ForegroundColor}"
+                                                                VerticalAlignment="Center"
+                                                                Margin="0.5,0,0,0" />
+                                                    </StackPanel>
+                                                    <Path Data="M 4.5,0 L 0.5,5.5 L 3.8,5.5 L 2.6,10.5 L 7.5,4.2 L 4.3,4.2 Z"
+                                                          Fill="#FFF59E0B"
+                                                          Stretch="Uniform"
+                                                          Width="8"
+                                                          Height="12"
+                                                          Margin="0,0,3,0"
+                                                          VerticalAlignment="Center"
+                                                          Visibility="{Binding IsBatteryCharging, Converter={StaticResource BooleanToVisibilityConverter}, Mode=OneWay}" />
+                                                    <TextBlock Text="{Binding BatteryPercentText, Mode=OneWay}"
+                                                               FontWeight="SemiBold"
+                                                               FontSize="12"
+                                                               VerticalAlignment="Center"
+                                                               MinWidth="32">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Foreground" Value="{DynamicResource ForegroundColor}" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsBatteryLow, Mode=OneWay}" Value="True">
+                                                                        <Setter Property="Foreground" Value="#FFEF4444" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                </StackPanel>
+                                            </Grid>
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
@@ -122,7 +169,7 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn x:Name="editColumn" Width="100">
+                                <GridViewColumn x:Name="editColumn" Width="86">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <StackPanel Width="{Binding ElementName=editColumn, Path=Width}">
@@ -136,7 +183,7 @@
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
-                                <GridViewColumn x:Name="customColorColumn" Width="150">
+                                <GridViewColumn x:Name="customColorColumn" Width="134">
                                     <GridViewColumn.CellTemplate>
                                         <DataTemplate>
                                             <StackPanel Width="{Binding ElementName=customColorColumn, Path=Width}">

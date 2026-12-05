@@ -1,9 +1,27 @@
 {
-  "latest_version": "1.0.1",
-  "latest_version_number_info": {"majorPart": 1, "minorPart": 0, "buildPart": 1},
-  "updated_at": "2026-11-15T17:55:00+0000",
+  "latest_version": "1.0.2",
+  "latest_version_number_info": {"majorPart": 1, "minorPart": 0, "buildPart": 2},
+  "updated_at": "2026-12-05T00:15:00+0000",
   "changelog": {
     "versions": [
+    {
+      "version_str": "1.0.2",
+      "version_number_info": {"majorPart": 1, "minorPart": 0, "buildPart": 2},
+      "base_header": "ApexPad 1.0.2",
+      "release_date": "2026-12-05T00:15:00+0000",
+      "locales": [
+        {
+          "code": "en",
+          "header": "ApexPad 1.0.2",
+          "log_text": ["* Visual vector battery meter in Controllers tab with dynamic color bar (green/amber/red), charging bolt icon and Spanish status tooltip",
+            "* Fixed DualShock 4 USB battery percentage scale (BATTERY_MAX_USB = 10 per Sony HID spec) preventing readings from getting stuck at 90%",
+            "* Added BatteryMeterTests regression suite (18/18 unit tests passing)"],
+          "editor": "Flavio6931",
+          "editors_note": ["Battery meter UI & DS4 USB 100% reading fix"],
+          "updated_at": "2026-12-05T00:15:00+0000"
+        }
+      ]
+    },
     {
       "version_str": "1.0.1",
       "version_number_info": {"majorPart": 1, "minorPart": 0, "buildPart": 1},

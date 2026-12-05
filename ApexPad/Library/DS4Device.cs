@@ -198,10 +198,20 @@ namespace DS4Windows
         // due to hardware.
         internal const int WARN_INTERVAL_BT = 500;
         internal const int WARN_INTERVAL_USB = 100;
-        // Maximum values for battery level when no USB cable is connected
-        // and when a USB cable is connected
+        // Valores máximos de nivel de batería: BT usa 0..8; en USB Sony reporta 0..10 (0..100%) y 11 como estado FULL.
         internal const int BATTERY_MAX = 8;
-        internal const int BATTERY_MAX_USB = 11;
+        internal const int BATTERY_MAX_USB = 10;
+
+        /// <summary>
+        /// Decodifica el byte de estado de batería del DualShock 4 (bit 0x10 = cable USB; en USB 0..10 mapea a 0..100% y 11 = carga completa).
+        /// </summary>
+        public static int CalculateBatteryPercentage(byte rawStatusByte, out bool isCharging)
+        {
+            isCharging = (rawStatusByte & 0x10) != 0;
+            int maxBatteryValue = isCharging ? BATTERY_MAX_USB : BATTERY_MAX;
+            int tempBattery = (rawStatusByte & 0x0f) * 100 / maxBatteryValue;
+            return Math.Min(tempBattery, 100);
+        }
         public const string BLANK_SERIAL = "00:00:00:00:00:00";
         public const byte SERIAL_FEATURE_ID = 18;
         protected HidDevice hDevice;
@@ -1028,7 +1038,6 @@ namespace DS4Windows
                 bool syncWriteReport = true;
                 bool forceWrite = false;
 
-                int maxBatteryValue = 0;
                 int tempBattery = 0;
                 bool tempCharging = charging;
                 uint tempStamp = 0;
@@ -1248,16 +1257,13 @@ namespace DS4Windows
                     if ((this.featureSet & VidPidFeatureSet.NoBatteryReading) == 0)
                     {
                         tempByte = inputReport[30];
-                        tempCharging = (tempByte & 0x10) != 0;
+                        tempBattery = CalculateBatteryPercentage(tempByte, out tempCharging);
                         if (tempCharging != charging)
                         {
                             charging = tempCharging;
                             ChargingChanged?.Invoke(this, EventArgs.Empty);
                         }
 
-                        maxBatteryValue = charging ? BATTERY_MAX_USB : BATTERY_MAX;
-                        tempBattery = (tempByte & 0x0f) * 100 / maxBatteryValue;
-                        tempBattery = Math.Min(tempBattery, 100);
                         if (tempBattery != battery)
                         {
                             battery = tempBattery;
