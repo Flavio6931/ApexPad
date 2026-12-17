@@ -16,7 +16,7 @@ La carpeta [`rust/`](rust/) contiene la reescritura nativa en **Rust (Edition 20
 - **Soporte Multi-Mando Nativo:** DualShock 4 v1/v2/Dongle (USB `0x01`/`0x05`, Bluetooth `0x11` con CRC-32 y escala oficial Sony hasta `100 %` real), DualSense / DualSense Edge, Switch Pro y Joy-Con L/R, con filtro anti-clones ViGEmBus de 3 capas (`HID` + `cfgmgr32` + OUI).
 - **Interfaz y Editor de Perfiles 1:1:** Las 6 pestañas principales (`Mandos`, `Perfiles`, `Perfiles automáticos`, `Ranuras de salida`, `Opciones`, `Registro`) y el editor completo de perfiles (diagrama interactivo, curvas de ejes con editor Bézier personalizado, barra de luz, panel táctil, giroscopio 1€ / volante 360°, importación XML `<DS4Windows>` anti-XXE, servidor UDP DSU y OSC en loopback).
 - **Hardening de Seguridad:** Binario compilado con `Control Flow Guard` (`-C control-flow-guard`), rutas locales remapeadas (`--remap-path-prefix`), pipe exclusivo por SID del usuario actual y cero rutas locales expuestas.
-- **Aislamiento Independiente:** Configuración en `%APPDATA%\ApexPadRust` e instalación en `%LOCALAPPDATA%\Programs\ApexPadRust` sin sobrescribir ni interferir con la edición C#.
+- **Instalación y Datos Independientes:** Configuración en `%APPDATA%\ApexPadRust` e instalación en `%LOCALAPPDATA%\Programs\ApexPad\ApexPad.exe` (reemplazando limpiamente los binarios `.NET` previos sin tocar perfiles).
 
 ### Compilación y Generación del Instalador (Rust x64)
 

@@ -5,8 +5,10 @@
 
 .DESCRIPTION
     Usa el compilador nativo csc.exe (.NET Framework 4.x) de Windows para crear un instalador
-    sin dependencias externas. Por defecto escribe los binarios en %TEMP%\ApexPadRust_dist
-    para mantener el repositorio Git 100 % libre de ejecutables y archivos comprimidos.
+    que instala o reemplaza ApexPad directamente en %LOCALAPPDATA%\Programs\ApexPad\ApexPad.exe,
+    limpiando automáticamente los archivos heredados de .NET 8 si había una versión C# previa
+    sin tocar tus perfiles en %APPDATA%. Por defecto escribe los artefactos en
+    %TEMP%\ApexPadRust_dist para mantener el repositorio Git 100 % libre de binarios.
 #>
 [CmdletBinding()]
 param(
@@ -91,14 +93,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Instalador de ApexPad Rust")]
-[assembly: AssemblyProduct("ApexPad Rust")]
+[assembly: AssemblyTitle("Instalador de ApexPad")]
+[assembly: AssemblyProduct("ApexPad")]
 [assembly: AssemblyCompany("Flavio Morales")]
 [assembly: AssemblyCopyright("GNU GPLv3 - Flavio Morales (Flavio6931)")]
 [assembly: AssemblyVersion("__VERSION__.0")]
 [assembly: AssemblyFileVersion("__VERSION__.0")]
 
-namespace ApexPadRustSetup
+namespace ApexPadSetup
 {
     internal sealed class InstallOptions
     {
@@ -126,7 +128,7 @@ namespace ApexPadRustSetup
                 {
                     try
                     {
-                        string logPath = Path.Combine(Path.GetTempPath(), "ApexPadRust-Setup-error.log");
+                        string logPath = Path.Combine(Path.GetTempPath(), "ApexPad-Setup-error.log");
                         File.WriteAllText(logPath, ex.ToString(), new UTF8Encoding(true));
                     }
                     catch
@@ -209,17 +211,25 @@ namespace ApexPadRustSetup
 
     internal static class InstallerEngine
     {
-        public const string DisplayAppName = "ApexPad Rust";
-        public const string FolderName = "ApexPadRust";
-        public const string ExeName = "ApexPad-Rust.exe";
-        public const string ProcessName = "ApexPad-Rust";
+        public const string DisplayAppName = "ApexPad";
+        public const string FolderName = "ApexPad";
+        public const string ExeName = "ApexPad.exe";
         public const string AppVersion = "__VERSION__";
         public const string ArchLabel = "x64";
-        public const string ResourceName = "ApexPadRust.payload.zip";
-        private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexPadRust";
-        private const string AppPathsSubKey = @"Software\Microsoft\Windows\CurrentVersion\App Paths\ApexPad-Rust.exe";
+        public const string ResourceName = "ApexPad.payload.zip";
+        private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexPad";
+        private const string AppPathsSubKey = @"Software\Microsoft\Windows\CurrentVersion\App Paths\ApexPad.exe";
+        private const string LegacyRustUninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexPadRust";
+        private const string LegacyRustAppPathsSubKey = @"Software\Microsoft\Windows\CurrentVersion\App Paths\ApexPad-Rust.exe";
         private const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "ApexPadRust";
+
+        private static readonly string[] LegacyDotNetDirs = new string[]
+        {
+            "ar", "BezierCurveEditor", "cs", "de", "el", "es", "fi", "fr", "he",
+            "hu-HU", "it", "ja", "ko", "ms", "nl", "pl", "Profiles", "pt", "pt-BR",
+            "ru", "se", "tr", "uk-UA", "vi", "zh-CN", "zh-hans", "zh-Hant"
+        };
 
         public static string GetDefaultInstallDir()
         {
@@ -239,12 +249,18 @@ namespace ApexPadRustSetup
             string targetDir = Path.GetFullPath(opts.TargetDir.Trim());
             string exePath = Path.Combine(targetDir, ExeName);
 
-            Notify(reportProgress, 6, "Cerrando instancias activas de ApexPad Rust...");
-            StopRunningRustInstances(exePath);
+            Notify(reportProgress, 6, "Cerrando instancias activas de ApexPad...");
+            StopRunningInstances(exePath);
 
             Directory.CreateDirectory(targetDir);
 
-            Notify(reportProgress, 15, "Extrayendo binario y licencias de ApexPad Rust...");
+            if (IsLegacyDotNetInstall(targetDir))
+            {
+                Notify(reportProgress, 12, "Reemplazando archivos obsoletos de ApexPad (.NET)...");
+                CleanupLegacyDotNetFiles(targetDir);
+            }
+
+            Notify(reportProgress, 20, "Extrayendo binario nativo de ApexPad (Rust x64)...");
             long installedBytes = ExtractEmbeddedPayload(targetDir, reportProgress);
 
             if (!File.Exists(exePath))
@@ -252,8 +268,8 @@ namespace ApexPadRustSetup
                 throw new FileNotFoundException("No se encontró el binario tras la extracción.", exePath);
             }
 
-            Notify(reportProgress, 85, "Creando accesos directos y registro de Windows...");
-            const string shortcutDesc = "ApexPad Rust - Emulador de mandos de baja latencia";
+            Notify(reportProgress, 85, "Actualizando accesos directos y registro de Windows...");
+            const string shortcutDesc = "ApexPad - Emulador de mandos de baja latencia (Rust)";
 
             if (opts.CreateDesktopShortcut)
             {
@@ -275,6 +291,7 @@ namespace ApexPadRustSetup
             RegisterUninstallEntry(targetDir, exePath, uninstallScript, installedBytes);
             RegisterAppPaths(targetDir, exePath);
             ConfigureStartupEntry(exePath, opts.RunAtStartup);
+            CleanupLegacySideBySideRustInstall(targetDir);
             SHChangeNotify(0x08000000, 0x0000, IntPtr.Zero, IntPtr.Zero);
 
             Notify(reportProgress, 100, "Instalación completada correctamente.");
@@ -297,7 +314,90 @@ namespace ApexPadRustSetup
             if (callback != null) callback(pct, msg);
         }
 
-        private static void StopRunningRustInstances(string targetExePath)
+        private static bool IsLegacyDotNetInstall(string targetDir)
+        {
+            return File.Exists(Path.Combine(targetDir, "ApexPad.dll")) ||
+                   File.Exists(Path.Combine(targetDir, "ApexPad.runtimeconfig.json")) ||
+                   File.Exists(Path.Combine(targetDir, "coreclr.dll"));
+        }
+
+        private static void CleanupLegacyDotNetFiles(string targetDir)
+        {
+            string[] filePatterns = new string[]
+            {
+                "*.dll", "*.pdb", "*.deps.json", "*.runtimeconfig.json",
+                "createdump.exe", "NLog.config", "ApexPad.exe"
+            };
+
+            foreach (string pattern in filePatterns)
+            {
+                foreach (string file in Directory.GetFiles(targetDir, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    try
+                    {
+                        File.Delete(file);
+                    }
+                    catch
+                    {
+                        // Continuar si un archivo está bloqueado temporalmente; la extracción sobrescribirá ApexPad.exe.
+                    }
+                }
+            }
+
+            foreach (string sub in LegacyDotNetDirs)
+            {
+                string subPath = Path.Combine(targetDir, sub);
+                if (Directory.Exists(subPath))
+                {
+                    try
+                    {
+                        Directory.Delete(subPath, true);
+                    }
+                    catch
+                    {
+                        // Ignorar si alguna carpeta de idioma no se puede borrar en este instante.
+                    }
+                }
+            }
+        }
+
+        private static void CleanupLegacySideBySideRustInstall(string currentTargetDir)
+        {
+            try
+            {
+                string legacyDir = Path.GetFullPath(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Programs",
+                    "ApexPadRust"));
+
+                if (!string.Equals(legacyDir, currentTargetDir, StringComparison.OrdinalIgnoreCase) &&
+                    Directory.Exists(legacyDir))
+                {
+                    Directory.Delete(legacyDir, true);
+                }
+
+                string desktopLegacy = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    "ApexPad Rust.lnk");
+                if (File.Exists(desktopLegacy)) File.Delete(desktopLegacy);
+
+                string programsDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                string startRootLegacy = Path.Combine(programsDir, "ApexPad Rust.lnk");
+                if (File.Exists(startRootLegacy)) File.Delete(startRootLegacy);
+
+                string startFolderLegacy = Path.Combine(programsDir, "ApexPad Rust");
+                if (Directory.Exists(startFolderLegacy)) Directory.Delete(startFolderLegacy, true);
+
+                Registry.CurrentUser.DeleteSubKeyTree(LegacyRustUninstallSubKey, false);
+                Registry.CurrentUser.DeleteSubKeyTree(LegacyRustAppPathsSubKey, false);
+            }
+            catch
+            {
+                // Limpieza opcional de instalación paralela previa; no bloquear la instalación principal.
+            }
+        }
+
+        private static void StopRunningInstances(string targetExePath)
         {
             int myPid = Process.GetCurrentProcess().Id;
             Process[] procs = Process.GetProcesses();
@@ -307,7 +407,10 @@ namespace ApexPadRustSetup
                 {
                     if (p.Id == myPid || p.HasExited) continue;
 
-                    bool match = string.Equals(p.ProcessName, ProcessName, StringComparison.OrdinalIgnoreCase);
+                    bool match =
+                        string.Equals(p.ProcessName, "ApexPad", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(p.ProcessName, "ApexPad-Rust", StringComparison.OrdinalIgnoreCase);
+
                     if (!match)
                     {
                         try
@@ -344,8 +447,7 @@ namespace ApexPadRustSetup
                 }
             }
 
-            // Dar un breve margen para liberar el handle del archivo antes de sobrescribir.
-            Thread.Sleep(250);
+            Thread.Sleep(300);
         }
 
         private static long ExtractEmbeddedPayload(string targetDir, Action<int, string> reportProgress)
@@ -397,7 +499,7 @@ namespace ApexPadRustSetup
                         entry.ExtractToFile(destPath, true);
                         totalBytes += entry.Length;
 
-                        int pct = 20 + (int)(62.0 * index / total);
+                        int pct = 24 + (int)(58.0 * index / total);
                         Notify(reportProgress, pct, string.Format("Extrayendo archivos ({0}/{1})...", index, total));
                     }
                 }
@@ -448,26 +550,26 @@ namespace ApexPadRustSetup
             string content = @"param()
 Add-Type -AssemblyName System.Windows.Forms
 $resp = [System.Windows.Forms.MessageBox]::Show(
-    '¿Deseas desinstalar ApexPad Rust de este equipo? (Tus perfiles en %APPDATA%\ApexPadRust se conservarán)',
-    'Desinstalar ApexPad Rust',
+    '¿Deseas desinstalar ApexPad de este equipo? (Tus perfiles en %APPDATA%\ApexPadRust se conservarán)',
+    'Desinstalar ApexPad',
     [System.Windows.Forms.MessageBoxButtons]::YesNo,
     [System.Windows.Forms.MessageBoxIcon]::Question
 )
 if ($resp -ne [System.Windows.Forms.DialogResult]::Yes) { exit 0 }
 
-Get-Process | Where-Object { $_.ProcessName -ieq 'ApexPad-Rust' } | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process | Where-Object { $_.ProcessName -ieq 'ApexPad' -or $_.ProcessName -ieq 'ApexPad-Rust' } | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 350
 
 $programsDir = [Environment]::GetFolderPath('Programs')
-$desktopLnk = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'ApexPad Rust.lnk'
-$startRootLnk = Join-Path $programsDir 'ApexPad Rust.lnk'
-$startFolder = Join-Path $programsDir 'ApexPad Rust'
+$desktopLnk = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'ApexPad.lnk'
+$startRootLnk = Join-Path $programsDir 'ApexPad.lnk'
+$startFolder = Join-Path $programsDir 'ApexPad'
 
 Remove-Item -Path $desktopLnk -Force -ErrorAction SilentlyContinue
 Remove-Item -Path $startRootLnk -Force -ErrorAction SilentlyContinue
 Remove-Item -Path $startFolder -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexPadRust' -Force -ErrorAction SilentlyContinue
-Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\ApexPad-Rust.exe' -Force -ErrorAction SilentlyContinue
+Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexPad' -Force -ErrorAction SilentlyContinue
+Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\ApexPad.exe' -Force -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'ApexPadRust' -ErrorAction SilentlyContinue
 
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -570,7 +672,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList ""/c timeout /t 2 /nobreak >nul 
 
             var lblTitle = new Label
             {
-                Text = string.Format("{0} v{1} ({2})",
+                Text = string.Format("{0} v{1} ({2} — Rust)",
                     InstallerEngine.DisplayAppName, InstallerEngine.AppVersion, InstallerEngine.ArchLabel),
                 Font = new Font("Segoe UI", 16f, FontStyle.Bold),
                 ForeColor = Color.White,
@@ -580,7 +682,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList ""/c timeout /t 2 /nobreak >nul 
 
             var lblSubtitle = new Label
             {
-                Text = "Motor nativo en Rust (~4 MB RAM) para DualShock 4, DualSense, Switch Pro y Joy-Con.",
+                Text = "Motor nativo en Rust (~3 MB RAM) para DualShock 4, DualSense, Switch Pro y Joy-Con.",
                 ForeColor = Color.FromArgb(148, 163, 184),
                 Location = new Point(26, 54),
                 Size = new Size(496, 34)
@@ -619,7 +721,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList ""/c timeout /t 2 /nobreak >nul 
 
             chkDesktop = new CheckBox
             {
-                Text = "Crear acceso directo en el Escritorio (ApexPad Rust)",
+                Text = "Crear acceso directo en el Escritorio (ApexPad)",
                 Checked = initialOpts.CreateDesktopShortcut,
                 Location = new Point(24, 160),
                 Size = new Size(492, 24),
@@ -647,7 +749,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList ""/c timeout /t 2 /nobreak >nul 
 
             chkLaunch = new CheckBox
             {
-                Text = "Iniciar ApexPad Rust al finalizar la instalación",
+                Text = "Iniciar ApexPad al finalizar la instalación",
                 Checked = initialOpts.LaunchAfterInstall,
                 Location = new Point(24, 244),
                 Size = new Size(492, 24),
@@ -665,7 +767,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList ""/c timeout /t 2 /nobreak >nul 
 
             lblStatus = new Label
             {
-                Text = "Listo para instalar en tu equipo (sin afectar ApexPad C# si ya está instalado).",
+                Text = "Reemplazará ApexPad existente en esta carpeta conservando tus perfiles.",
                 ForeColor = Color.FromArgb(148, 163, 184),
                 Location = new Point(24, 312),
                 Size = new Size(498, 22)
@@ -740,7 +842,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList ""/c timeout /t 2 /nobreak >nul 
         {
             using (var dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "Selecciona la carpeta donde deseas instalar ApexPad Rust:";
+                dlg.Description = "Selecciona la carpeta donde deseas instalar ApexPad:";
                 dlg.SelectedPath = txtPath.Text;
                 if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
                 {
@@ -855,7 +957,7 @@ if (Test-Path $tempWork) {
 New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
 try {
-    Copy-Item -Path $releaseExe -Destination (Join-Path $stagingDir "ApexPad-Rust.exe") -Force
+    Copy-Item -Path $releaseExe -Destination (Join-Path $stagingDir "ApexPad.exe") -Force
 
     foreach ($docFile in @("LICENSE.txt", "NOTICE.txt", "contributors.txt")) {
         $srcDoc = Join-Path $repoRoot $docFile
@@ -893,7 +995,7 @@ try {
         /platform:x64 `
         "/win32icon:$IconPath" `
         "/out:$setupPath" `
-        "/res:$zipPath,ApexPadRust.payload.zip" `
+        "/res:$zipPath,ApexPad.payload.zip" `
         /r:System.dll `
         /r:System.Core.dll `
         /r:System.Drawing.dll `
