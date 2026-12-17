@@ -25,6 +25,8 @@ const IOCTL_VIGEM_WAIT_DEVICE_READY: u32 = 0x002A_A010;
 const IOCTL_DS4_SUBMIT_REPORT: u32 = 0x002A_A80C;
 const IOCTL_DS4_REQUEST_NOTIFICATION: u32 = 0x002A_A810;
 const TARGET_TYPE_DUALSHOCK4_WIRED: i32 = 2;
+/// Máximo de frames idénticos consecutivos que se omiten antes de enviar un keep-alive a ViGEmBus.
+const MAX_UNCHANGED_SKIPS: u16 = 250;
 
 #[repr(C)]
 struct VigemPluginTarget {
@@ -340,6 +342,8 @@ enum VirtualTarget {
         target: Xbox360Wired<Arc<Client>>,
         rumble: Arc<SharedRumbleState>,
         notify_thread: Option<thread::JoinHandle<()>>,
+        last_x360: Option<XGamepad>,
+        unchanged_skips: u16,
     },
     DualShock4 {
         target: Ds4NativeTarget,
@@ -348,6 +352,8 @@ enum VirtualTarget {
         notify_stop: Arc<AtomicBool>,
         notify_client: Option<Arc<Client>>,
         notify_thread: Option<thread::JoinHandle<()>>,
+        last_ds4: Option<DS4Report>,
+        unchanged_skips: u16,
     },
 }
 
@@ -387,6 +393,8 @@ impl VirtualController {
                         target,
                         rumble,
                         notify_thread,
+                        last_x360: None,
+                        unchanged_skips: 0,
                     },
                 })
             }
@@ -414,6 +422,8 @@ impl VirtualController {
                         notify_stop,
                         notify_client,
                         notify_thread,
+                        last_ds4: None,
+                        unchanged_skips: 0,
                     },
                 })
             }
@@ -444,18 +454,51 @@ impl VirtualController {
         }
     }
 
-    /// Envía el frame mapeado al controlador virtual correspondiente.
+    /// Envía el frame mapeado al controlador virtual, omitiendo `DeviceIoControl` redundantes
+    /// cuando el reporte es idéntico al último enviado (con refresco keep-alive cada 250 frames).
     pub fn update(&mut self, state: &ControllerState) -> Result<(), String> {
         match &mut self.inner {
-            VirtualTarget::Xbox360 { target, .. } => {
+            VirtualTarget::Xbox360 {
+                target,
+                last_x360,
+                unchanged_skips,
+                ..
+            } => {
                 let report = to_x360_gamepad(state);
+                if should_skip_unchanged_report(
+                    last_x360.as_ref(),
+                    &report,
+                    unchanged_skips,
+                    x360_reports_equal,
+                ) {
+                    return Ok(());
+                }
                 target
                     .update(&report)
-                    .map_err(|e| format!("Error enviando reporte X360: {e:?}"))
+                    .map_err(|e| format!("Error enviando reporte X360: {e:?}"))?;
+                *last_x360 = Some(report);
+                *unchanged_skips = 0;
+                Ok(())
             }
-            VirtualTarget::DualShock4 { target, .. } => {
+            VirtualTarget::DualShock4 {
+                target,
+                last_ds4,
+                unchanged_skips,
+                ..
+            } => {
                 let report = to_ds4_report(state);
-                target.update(&report)
+                if should_skip_unchanged_report(
+                    last_ds4.as_ref(),
+                    &report,
+                    unchanged_skips,
+                    ds4_reports_equal,
+                ) {
+                    return Ok(());
+                }
+                target.update(&report)?;
+                *last_ds4 = Some(report);
+                *unchanged_skips = 0;
+                Ok(())
             }
         }
     }
@@ -494,6 +537,52 @@ impl Drop for VirtualController {
                 }
             }
         }
+    }
+}
+
+/// Compara todos los campos de dos reportes XInput de Xbox 360 (exactitud de 1 bit/LSB sin padding).
+#[inline]
+pub fn x360_reports_equal(a: &XGamepad, b: &XGamepad) -> bool {
+    a.buttons.raw == b.buttons.raw
+        && a.left_trigger == b.left_trigger
+        && a.right_trigger == b.right_trigger
+        && a.thumb_lx == b.thumb_lx
+        && a.thumb_ly == b.thumb_ly
+        && a.thumb_rx == b.thumb_rx
+        && a.thumb_ry == b.thumb_ry
+}
+
+/// Compara todos los campos de dos reportes DualShock 4 de ViGEmBus (exactitud de 1 bit/LSB sin padding).
+#[inline]
+pub fn ds4_reports_equal(a: &DS4Report, b: &DS4Report) -> bool {
+    a.thumb_lx == b.thumb_lx
+        && a.thumb_ly == b.thumb_ly
+        && a.thumb_rx == b.thumb_rx
+        && a.thumb_ry == b.thumb_ry
+        && a.buttons == b.buttons
+        && a.special == b.special
+        && a.trigger_l == b.trigger_l
+        && a.trigger_r == b.trigger_r
+}
+
+#[inline]
+fn should_skip_unchanged_report<T, F>(
+    last: Option<&T>,
+    current: &T,
+    unchanged_skips: &mut u16,
+    equal: F,
+) -> bool
+where
+    F: FnOnce(&T, &T) -> bool,
+{
+    if let Some(prev) = last
+        && equal(prev, current)
+        && *unchanged_skips < MAX_UNCHANGED_SKIPS
+    {
+        *unchanged_skips += 1;
+        true
+    } else {
+        false
     }
 }
 
@@ -670,5 +759,175 @@ mod tests {
         let rumble = SharedRumbleState::default();
         rumble.store(210, 90);
         assert_eq!(rumble.load(), (210, 90));
+    }
+
+    #[test]
+    fn report_equality_helpers_detect_identical_and_single_bit_or_lsb_changes() {
+        let base = ControllerState::default();
+        let x_base = to_x360_gamepad(&base);
+        let d_base = to_ds4_report(&base);
+
+        assert!(x360_reports_equal(&x_base, &to_x360_gamepad(&base)));
+        assert!(ds4_reports_equal(&d_base, &to_ds4_report(&base)));
+
+        type StateMutator = fn(&mut ControllerState);
+
+        // Cualquier botón individual (incluido Triángulo) debe marcar diferencia en X360 y DS4.
+        let toggle_cases: [(&str, StateMutator); 21] = [
+            ("cross", |s| s.cross = true),
+            ("circle", |s| s.circle = true),
+            ("square", |s| s.square = true),
+            ("triangle", |s| s.triangle = true),
+            ("l1", |s| s.l1 = true),
+            ("r1", |s| s.r1 = true),
+            ("l3", |s| s.l3 = true),
+            ("r3", |s| s.r3 = true),
+            ("share", |s| s.share = true),
+            ("options", |s| s.options = true),
+            ("ps", |s| s.ps = true),
+            ("dpad_up", |s| s.dpad_up = true),
+            ("dpad_down", |s| s.dpad_down = true),
+            ("dpad_left", |s| s.dpad_left = true),
+            ("dpad_right", |s| s.dpad_right = true),
+            // Cambios de 1 LSB en sticks y gatillos.
+            ("lx+1", |s| s.lx = s.lx.saturating_add(1)),
+            ("ly+1", |s| s.ly = s.ly.saturating_add(1)),
+            ("rx-1", |s| s.rx = s.rx.saturating_sub(1)),
+            ("ry-1", |s| s.ry = s.ry.saturating_sub(1)),
+            ("l2+1", |s| s.l2 = 1),
+            ("r2+1", |s| s.r2 = 1),
+        ];
+        for (name, mutate) in toggle_cases {
+            let mut changed = base;
+            mutate(&mut changed);
+            assert!(
+                !x360_reports_equal(&x_base, &to_x360_gamepad(&changed)),
+                "X360 must detect change for {name}"
+            );
+            assert!(
+                !ds4_reports_equal(&d_base, &to_ds4_report(&changed)),
+                "DS4 must detect change for {name}"
+            );
+        }
+
+        // Botones exclusivos de DS4 (touch_button, l2_btn/r2_btn digitales).
+        for (name, mutate) in [
+            ("touch_button", (|s: &mut ControllerState| s.touch_button = true) as fn(&mut ControllerState)),
+            ("l2_btn", |s: &mut ControllerState| s.l2_btn = true),
+            ("r2_btn", |s: &mut ControllerState| s.r2_btn = true),
+        ] {
+            let mut changed = base;
+            mutate(&mut changed);
+            assert!(
+                !ds4_reports_equal(&d_base, &to_ds4_report(&changed)),
+                "DS4 must detect change for {name}"
+            );
+        }
+
+        // Verificar 1 LSB directo sobre los campos nativos de XGamepad y DS4Report.
+        let mut x_1lsb = x_base;
+        x_1lsb.thumb_lx = x_1lsb.thumb_lx.wrapping_add(1);
+        assert!(!x360_reports_equal(&x_base, &x_1lsb));
+        let mut x_trig = x_base;
+        x_trig.left_trigger = 1;
+        assert!(!x360_reports_equal(&x_base, &x_trig));
+        let mut x_btn = x_base;
+        x_btn.buttons.raw ^= XButtons::Y;
+        assert!(!x360_reports_equal(&x_base, &x_btn));
+
+        let mut d_1lsb = d_base;
+        d_1lsb.thumb_ry = d_1lsb.thumb_ry.wrapping_add(1);
+        assert!(!ds4_reports_equal(&d_base, &d_1lsb));
+    }
+
+    #[test]
+    fn unchanged_skip_counter_suppresses_250_frames_then_refreshes_and_resets_on_change() {
+        let base = to_x360_gamepad(&ControllerState::default());
+        let mut last: Option<XGamepad> = None;
+        let mut skips = 0u16;
+
+        // Primer frame siempre se envía.
+        assert!(!should_skip_unchanged_report(
+            last.as_ref(),
+            &base,
+            &mut skips,
+            x360_reports_equal
+        ));
+        last = Some(base);
+        skips = 0;
+
+        // Exactamente 250 frames idénticos consecutivos se omiten.
+        for expected in 1..=MAX_UNCHANGED_SKIPS {
+            assert!(should_skip_unchanged_report(
+                last.as_ref(),
+                &base,
+                &mut skips,
+                x360_reports_equal
+            ));
+            assert_eq!(skips, expected);
+        }
+
+        // El frame 251 idéntico fuerza un envío keep-alive.
+        assert!(!should_skip_unchanged_report(
+            last.as_ref(),
+            &base,
+            &mut skips,
+            x360_reports_equal
+        ));
+        skips = 0;
+
+        // Cualquier cambio (ej. pulsar Triángulo) en mitad del conteo envía inmediatamente.
+        assert!(should_skip_unchanged_report(
+            last.as_ref(),
+            &base,
+            &mut skips,
+            x360_reports_equal
+        ));
+        assert_eq!(skips, 1);
+
+        let triangle_state = ControllerState {
+            triangle: true,
+            ..ControllerState::default()
+        };
+        let triangle_report = to_x360_gamepad(&triangle_state);
+        assert!(!should_skip_unchanged_report(
+            last.as_ref(),
+            &triangle_report,
+            &mut skips,
+            x360_reports_equal
+        ));
+
+        // Mismo comportamiento determinista para DS4 virtual (keep-alive a 250 + cambio 1 LSB / Triángulo).
+        let ds4_base = to_ds4_report(&ControllerState::default());
+        let mut ds4_skips = 0u16;
+        assert!(!should_skip_unchanged_report(
+            None,
+            &ds4_base,
+            &mut ds4_skips,
+            ds4_reports_equal
+        ));
+        for expected in 1..=MAX_UNCHANGED_SKIPS {
+            assert!(should_skip_unchanged_report(
+                Some(&ds4_base),
+                &ds4_base,
+                &mut ds4_skips,
+                ds4_reports_equal
+            ));
+            assert_eq!(ds4_skips, expected);
+        }
+        assert!(!should_skip_unchanged_report(
+            Some(&ds4_base),
+            &ds4_base,
+            &mut ds4_skips,
+            ds4_reports_equal
+        ));
+        ds4_skips = 0;
+        let ds4_triangle = to_ds4_report(&triangle_state);
+        assert!(!should_skip_unchanged_report(
+            Some(&ds4_base),
+            &ds4_triangle,
+            &mut ds4_skips,
+            ds4_reports_equal
+        ));
     }
 }

@@ -1,9 +1,11 @@
 //! Primitivas del sistema operativo Windows: RAII de handles, timer 1 ms, Anti-EcoQoS, instancia única y RAM.
 
 use std::ffi::OsStr;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::OnceLock;
 
 use apexpad_core::settings::ProcessPriorityOption;
 use windows_sys::Win32::Foundation::{
@@ -12,16 +14,94 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW};
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThread,
-    HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, SetThreadPriority,
-    THREAD_PRIORITY_HIGHEST,
+    GetThreadPriority, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
+    SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+/// Valor de error de `GetThreadPriority` según `WinBase.h` (`MAXLONG` = `0x7FFF_FFFF`).
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+const MMCSS_GAMES_TASK_W: [u16; 6] = [
+    b'G' as u16,
+    b'a' as u16,
+    b'm' as u16,
+    b'e' as u16,
+    b's' as u16,
+    0,
+];
+const AV_SET_MM_THREAD_CHARACTERISTICS_W: &[u8] = b"AvSetMmThreadCharacteristicsW\0";
+const AV_REVERT_MM_THREAD_CHARACTERISTICS: &[u8] = b"AvRevertMmThreadCharacteristics\0";
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut core::ffi::c_void;
+    fn GetProcAddress(
+        h_module: *mut core::ffi::c_void,
+        lp_proc_name: *const u8,
+    ) -> *const core::ffi::c_void;
+    fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
+}
+
+type AvSetMmThreadCharacteristicsWFn =
+    unsafe extern "system" fn(task_name: *const u16, task_index: *mut u32) -> HANDLE;
+type AvRevertMmThreadCharacteristicsFn = unsafe extern "system" fn(avrt_handle: HANDLE) -> i32;
+
+struct AvrtApi {
+    set_characteristics: AvSetMmThreadCharacteristicsWFn,
+    revert_characteristics: AvRevertMmThreadCharacteristicsFn,
+}
+
+static AVRT_API: OnceLock<Option<AvrtApi>> = OnceLock::new();
+
+fn load_system_dll(dll_name: &str) -> Option<*mut core::ffi::c_void> {
+    let mut sys_dir = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(sys_dir.as_mut_ptr(), sys_dir.len() as u32) } as usize;
+    let wide = if len > 0 && len < sys_dir.len() {
+        let mut full = Vec::with_capacity(len + 1 + dll_name.len() + 1);
+        full.extend_from_slice(&sys_dir[..len]);
+        if full.last().copied() != Some(b'\\' as u16) {
+            full.push(b'\\' as u16);
+        }
+        full.extend(OsStr::new(dll_name).encode_wide());
+        full.push(0);
+        full
+    } else {
+        to_wide_null(dll_name)
+    };
+    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if module.is_null() { None } else { Some(module) }
+}
+
+fn load_avrt_api() -> Option<AvrtApi> {
+    let module = load_system_dll("avrt.dll")?;
+    let set_ptr = unsafe { GetProcAddress(module, AV_SET_MM_THREAD_CHARACTERISTICS_W.as_ptr()) };
+    let revert_ptr =
+        unsafe { GetProcAddress(module, AV_REVERT_MM_THREAD_CHARACTERISTICS.as_ptr()) };
+    if set_ptr.is_null() || revert_ptr.is_null() {
+        unsafe {
+            FreeLibrary(module);
+        }
+        return None;
+    }
+    let set_characteristics: AvSetMmThreadCharacteristicsWFn =
+        unsafe { std::mem::transmute(set_ptr) };
+    let revert_characteristics: AvRevertMmThreadCharacteristicsFn =
+        unsafe { std::mem::transmute(revert_ptr) };
+    Some(AvrtApi {
+        set_characteristics,
+        revert_characteristics,
+    })
+}
+
+fn avrt_api() -> Option<&'static AvrtApi> {
+    AVRT_API.get_or_init(load_avrt_api).as_ref()
+}
 
 /// Contenedor RAII para un HANDLE Win32 válido.
 pub struct OwnedHandle(HANDLE);
@@ -102,6 +182,78 @@ impl Drop for LowLatencyGuard {
 pub fn elevate_current_thread() {
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+/// Guardia RAII que registra el hilo actual en MMCSS `"Games"` y eleva su prioridad Win32.
+/// Es `!Send` y `!Sync` porque MMCSS y la prioridad deben revertirse en el mismo hilo en `Drop`.
+pub struct GamingThreadGuard {
+    mmcss_handle: Option<HANDLE>,
+    previous_priority: Option<i32>,
+    priority_elevated: bool,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl GamingThreadGuard {
+    /// Registra el hilo actual en MMCSS `"Games"` (si `avrt.dll` está disponible) y fija prioridad
+    /// `THREAD_PRIORITY_TIME_CRITICAL` cuando `time_critical` es `true`, o `THREAD_PRIORITY_HIGHEST` si es `false`.
+    pub fn enter(time_critical: bool) -> Self {
+        let thread = unsafe { GetCurrentThread() };
+        let raw_prev = unsafe { GetThreadPriority(thread) };
+        let previous_priority = if raw_prev == THREAD_PRIORITY_ERROR_RETURN {
+            None
+        } else {
+            Some(raw_prev)
+        };
+
+        let mmcss_handle = avrt_api().and_then(|api| {
+            let mut task_index = 0u32;
+            let raw = unsafe {
+                (api.set_characteristics)(MMCSS_GAMES_TASK_W.as_ptr(), &mut task_index)
+            };
+            if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
+                Some(raw)
+            } else {
+                None
+            }
+        });
+
+        let target_priority = if time_critical {
+            THREAD_PRIORITY_TIME_CRITICAL
+        } else {
+            THREAD_PRIORITY_HIGHEST
+        };
+        let priority_elevated = unsafe { SetThreadPriority(thread, target_priority) != 0 };
+
+        Self {
+            mmcss_handle,
+            previous_priority,
+            priority_elevated,
+            _not_send_sync: PhantomData,
+        }
+    }
+
+    /// Indica si el hilo quedó registrado activamente en MMCSS (`avrt.dll`, tarea `"Games"`).
+    #[inline]
+    pub fn is_mmcss_active(&self) -> bool {
+        self.mmcss_handle.is_some()
+    }
+}
+
+impl Drop for GamingThreadGuard {
+    fn drop(&mut self) {
+        if let (Some(handle), Some(api)) = (self.mmcss_handle.take(), avrt_api()) {
+            unsafe {
+                let _ = (api.revert_characteristics)(handle);
+            }
+        }
+        if self.priority_elevated
+            && let Some(prev) = self.previous_priority
+        {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), prev);
+            }
+        }
     }
 }
 
@@ -242,5 +394,44 @@ mod tests {
         assert!(dos_path_to_nt_device_path("").is_none());
         assert!(dos_path_to_nt_device_path(r"relative\cmd.exe").is_none());
         assert!(dos_path_to_nt_device_path(r"1:\Windows\cmd.exe").is_none());
+    }
+
+    #[test]
+    fn gaming_thread_guard_enters_and_reverts_priority_and_mmcss_cleanly() {
+        let initial_prio = unsafe { GetThreadPriority(GetCurrentThread()) };
+        assert_ne!(initial_prio, THREAD_PRIORITY_ERROR_RETURN);
+
+        {
+            let guard_tc = GamingThreadGuard::enter(true);
+            let prio_tc = unsafe { GetThreadPriority(GetCurrentThread()) };
+            assert_eq!(prio_tc, THREAD_PRIORITY_TIME_CRITICAL);
+            // Verificar que el acceso a estado MMCSS es seguro independientemente de si el servicio está activo.
+            let _ = guard_tc.is_mmcss_active();
+        }
+        assert_eq!(
+            unsafe { GetThreadPriority(GetCurrentThread()) },
+            initial_prio
+        );
+
+        {
+            let guard_hi = GamingThreadGuard::enter(false);
+            let prio_hi = unsafe { GetThreadPriority(GetCurrentThread()) };
+            assert_eq!(prio_hi, THREAD_PRIORITY_HIGHEST);
+            let _ = guard_hi.is_mmcss_active();
+        }
+        assert_eq!(
+            unsafe { GetThreadPriority(GetCurrentThread()) },
+            initial_prio
+        );
+
+        // Ciclos repetidos de entrada/salida no deben generar pánico ni fugas de handles MMCSS.
+        for cycle in 0..16 {
+            let guard = GamingThreadGuard::enter(cycle % 2 == 0);
+            drop(guard);
+        }
+        assert_eq!(
+            unsafe { GetThreadPriority(GetCurrentThread()) },
+            initial_prio
+        );
     }
 }

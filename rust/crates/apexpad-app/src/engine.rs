@@ -15,6 +15,11 @@ use std::time::{Duration, Instant};
 use apexpad_core::auto_profile::{
     AutoProfileStore, load_auto_profiles, match_auto_profile, save_auto_profiles,
 };
+use apexpad_core::calibration::{
+    CalibrationStore, ControllerCalibration, MAX_BUTTON_DEBOUNCE_OVERRIDE_MS, StickCalibration,
+    TriggerCalibration, button_storage_key, load_calibrations, normalize_calibration_mac,
+    save_calibrations,
+};
 use apexpad_core::dsu_protocol::{
     DSU_CONN_BLUETOOTH, DSU_CONN_USB, DsuPadState, parse_mac_bytes,
 };
@@ -24,8 +29,8 @@ use apexpad_core::ipc::{
     pack_buttons_mask,
 };
 use apexpad_core::mapping::{
-    AxisRuntimeState, apply_ds4_trigger_mode, compute_lightbar_color,
-    map_controller_state_with_runtime,
+    AxisRuntimeState, CompiledProfile, apply_ds4_trigger_mode, compile_profile,
+    compute_lightbar_color, map_controller_state_calibrated,
 };
 use apexpad_core::osc_protocol::OscControlCommand;
 use apexpad_core::profile::{
@@ -45,12 +50,13 @@ use apexpad_core::state::{
     ConnectionType, ControllerKind, ControllerState, HapticFeedback, OutputTargetKind, RgbColor,
 };
 use apexpad_win::hid::{
-    DiscoveredHidDevice, HidReadOutcome, OpenHidDevice, enumerate_supported_devices,
+    DiscoveredHidDevice, HidOutputWriter, HidReadOutcome, OpenHidDevice,
+    enumerate_supported_devices,
 };
 use apexpad_win::hidhide::{HidHideClient, device_path_to_instance_id};
 use apexpad_win::pipe::run_ipc_server;
 use apexpad_win::sys::{
-    app_data_dir, apply_process_priority, current_working_set_mb, elevate_current_thread,
+    GamingThreadGuard, app_data_dir, apply_process_priority, current_working_set_mb,
     local_timestamp_string,
 };
 use apexpad_win::vigem::VirtualController;
@@ -60,7 +66,7 @@ use apexpad_win::win_ext::{
     list_visible_window_apps, send_keyboard_vk, send_mouse_button, send_mouse_middle_button,
     send_mouse_move, send_mouse_move_abs, send_mouse_wheel, set_run_at_startup,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use vigem_client::Client as ViGEmClient;
 
 use crate::osc_service::{OscMonitorSlot, OscServiceConfig, OscServiceHandle};
@@ -92,7 +98,13 @@ const GYRO_MOUSE_DEADZONE_DPS: f32 = 1.5;
 const GYRO_MOUSE_PIXELS_PER_DEG: f32 = 10.0;
 const GYRO_TILT_THRESHOLD_G: f32 = 0.35;
 const GYRO_CALIBRATION_SAMPLES: u8 = 32;
+const STICK_CENTER_CAL_SAMPLES: u8 = 64;
+const STICK_CENTER_TRIGGER_REST_MAX: u8 = 64;
 const MONITORS_CACHE_TTL: Duration = Duration::from_secs(2);
+const OFFLINE_UPDATE_BLOCKED_MSG: &str = "Modo Offline activo: comprobación externa desactivada.";
+const OUTPUT_WRITE_ERR_THROTTLE: Duration = Duration::from_secs(5);
+const DRAIN_SPIKE_THRESHOLD_MS: f32 = 8.0;
+const DRAIN_MAX_PENDING_REPORTS: usize = 3;
 const SONY_ACC_RES_PER_G: f32 = 8192.0;
 const SONY_GYRO_RES_DPS: f32 = 16.0;
 const SWITCH_ACC_RES_PER_G: f32 = 4096.0;
@@ -116,6 +128,7 @@ struct ControllerSlotControl {
     accel_bias: RwLock<[f32; 3]>,
     imu_bias_version: AtomicU64,
     calibrate_gyro_requested: AtomicBool,
+    calibrate_stick_center_requested: AtomicBool,
     disconnect_bt_on_exit: AtomicBool,
     snapshot: RwLock<ControllerSnapshot>,
     dsu_state: RwLock<DsuPadState>,
@@ -123,7 +136,7 @@ struct ControllerSlotControl {
 }
 
 /// Caché por hilo worker de banderas globales para evitar bloqueos de `settings` a 1000 Hz.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct WorkerSettingsCache {
     flash_high_latency: bool,
     flash_high_latency_ms: f32,
@@ -133,6 +146,8 @@ struct WorkerSettingsCache {
     abs_mouse_monitor: u8,
     osc_interpreting_monitoring: bool,
     verbose_log: bool,
+    offline_mode: bool,
+    competitive_low_latency: bool,
 }
 
 impl WorkerSettingsCache {
@@ -146,6 +161,149 @@ impl WorkerSettingsCache {
             abs_mouse_monitor: s.abs_mouse_monitor,
             osc_interpreting_monitoring: s.osc_interpreting_monitoring,
             verbose_log: s.verbose_log,
+            offline_mode: s.offline_mode,
+            competitive_low_latency: s.competitive_low_latency,
+        }
+    }
+}
+
+type OutputSlotPayload = (HapticFeedback, u8);
+type OutputChannelState = (Mutex<Option<OutputSlotPayload>>, Condvar);
+
+/// Canal coalescente de 1 ranura para desacoplar el envío HID (LED/vibración) del bucle de lectura 1000 Hz.
+/// Cada publicación sobrescribe cualquier petición pendiente y despierta al hilo escritor dedicado.
+struct CoalescingOutputChannel {
+    state: Arc<OutputChannelState>,
+    stop: Arc<AtomicBool>,
+}
+
+impl CoalescingOutputChannel {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(None), Condvar::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Publica el último `(feedback, bt_poll_rate)` sin bloquear jamás la lectura HID.
+    #[inline]
+    fn publish(&self, feedback: HapticFeedback, bt_poll_rate: u8) {
+        let (lock, cvar) = &*self.state;
+        *lock.lock() = Some((feedback, bt_poll_rate));
+        cvar.notify_one();
+    }
+
+    /// Señala el cierre al hilo de salida y despierta cualquier espera en curso.
+    fn close(&self) {
+        let (lock, cvar) = &*self.state;
+        let _guard = lock.lock();
+        self.stop.store(true, Ordering::Release);
+        cvar.notify_all();
+    }
+
+    /// Extrae el último valor pendiente o espera hasta recibir uno o cerrar el canal.
+    /// Si al cerrar queda una última orden pendiente (p. ej. parada de vibración), se entrega antes de terminar.
+    fn take_blocking(
+        state: &OutputChannelState,
+        stop: &AtomicBool,
+    ) -> Option<OutputSlotPayload> {
+        let (lock, cvar) = state;
+        let mut pending = lock.lock();
+        loop {
+            if let Some(item) = pending.take() {
+                return Some(item);
+            }
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
+            cvar.wait(&mut pending);
+        }
+    }
+
+    /// Ejecuta el bucle consumidor genérico hasta que el canal se cierra y drena el último valor publicado.
+    fn run_consumer_loop<F>(
+        state: Arc<OutputChannelState>,
+        stop: Arc<AtomicBool>,
+        mut on_item: F,
+    ) where
+        F: FnMut(HapticFeedback, u8),
+    {
+        while let Some((feedback, bt_poll_rate)) = Self::take_blocking(&state, &stop) {
+            on_item(feedback, bt_poll_rate);
+        }
+    }
+}
+
+/// Controlador de salida HID asíncrono por ranura con cierre y `.join()` deterministas.
+struct SlotOutputDispatcher {
+    channel: CoalescingOutputChannel,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl SlotOutputDispatcher {
+    /// Lanza el hilo `apexpad-out-{slot+1}` propietario exclusivo de `HidOutputWriter`.
+    fn spawn(engine: Arc<ApexEngine>, slot: usize, writer: HidOutputWriter) -> Option<Self> {
+        let channel = CoalescingOutputChannel::new();
+        let state = Arc::clone(&channel.state);
+        let stop = Arc::clone(&channel.stop);
+        let kind = writer.info().kind;
+        let connection = writer.info().connection;
+
+        let handle = thread::Builder::new()
+            .name(format!("apexpad-out-{}", slot + 1))
+            .spawn(move || {
+                let mut last_write_err_log: Option<Instant> = None;
+                CoalescingOutputChannel::run_consumer_loop(state, stop, |feedback, bt_poll_rate| {
+                    let pkt = build_output_report(kind, connection, feedback, bt_poll_rate);
+                    if pkt.is_empty() {
+                        return;
+                    }
+                    if !writer.write_output_report(&pkt)
+                        && last_write_err_log
+                            .is_none_or(|t| t.elapsed() >= OUTPUT_WRITE_ERR_THROTTLE)
+                    {
+                        last_write_err_log = Some(Instant::now());
+                        engine.push_log(
+                            &format!(
+                                "Mando #{}: fallo al enviar reporte LED/vibración al dispositivo HID ({:?}).",
+                                slot + 1,
+                                connection
+                            ),
+                            true,
+                        );
+                    }
+                });
+            })
+            .ok()?;
+
+        Some(Self {
+            channel,
+            handle: Some(handle),
+        })
+    }
+
+    #[inline]
+    fn publish(&self, feedback: HapticFeedback, bt_poll_rate: u8) {
+        self.channel.publish(feedback, bt_poll_rate);
+    }
+
+    /// Publica opcionalmente un feedback neutro final, señala parada y espera `.join()` del hilo de salida.
+    fn shutdown_and_join(mut self, final_feedback: Option<(HapticFeedback, u8)>) {
+        if let Some((fb, bt_poll_rate)) = final_feedback {
+            self.channel.publish(fb, bt_poll_rate);
+        }
+        self.channel.close();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SlotOutputDispatcher {
+    fn drop(&mut self) {
+        self.channel.close();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -1296,6 +1454,155 @@ impl SpecialActionEvaluator {
     }
 }
 
+/// Resultado promediado tras capturar `STICK_CENTER_CAL_SAMPLES` reportes crudos en reposo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StickCenterMeasurement {
+    ls_center_x: f32,
+    ls_center_y: f32,
+    rs_center_x: f32,
+    rs_center_y: f32,
+    l2_rest_min: u8,
+    r2_rest_min: u8,
+}
+
+/// Acumulador sin asignaciones de 64 reportes HID crudos en reposo para calibrar el centro de sticks y piso de gatillos.
+#[derive(Debug, Default, Clone, Copy)]
+struct StickCenterCalibrator {
+    samples_left: u8,
+    ls_x_sum: f32,
+    ls_y_sum: f32,
+    rs_x_sum: f32,
+    rs_y_sum: f32,
+    l2_max: u8,
+    r2_max: u8,
+}
+
+impl StickCenterCalibrator {
+    /// Inicia una captura limpia de `STICK_CENTER_CAL_SAMPLES` (64) reportes crudos en reposo.
+    fn start(&mut self) {
+        self.samples_left = STICK_CENTER_CAL_SAMPLES;
+        self.ls_x_sum = 0.0;
+        self.ls_y_sum = 0.0;
+        self.rs_x_sum = 0.0;
+        self.rs_y_sum = 0.0;
+        self.l2_max = 0;
+        self.r2_max = 0;
+    }
+
+    /// Acumula un reporte crudo mientras la captura esté activa; devuelve `Some` al completar la muestra 64.
+    fn push(&mut self, raw: &ControllerState) -> Option<StickCenterMeasurement> {
+        if self.samples_left == 0 {
+            return None;
+        }
+        self.ls_x_sum += f32::from(raw.lx);
+        self.ls_y_sum += f32::from(raw.ly);
+        self.rs_x_sum += f32::from(raw.rx);
+        self.rs_y_sum += f32::from(raw.ry);
+        self.l2_max = self.l2_max.max(raw.l2);
+        self.r2_max = self.r2_max.max(raw.r2);
+        self.samples_left -= 1;
+
+        if self.samples_left == 0 {
+            let inv = 1.0 / f32::from(STICK_CENTER_CAL_SAMPLES);
+            let l2_rest_min = if self.l2_max > 0 {
+                self.l2_max
+                    .saturating_add(1)
+                    .min(STICK_CENTER_TRIGGER_REST_MAX)
+            } else {
+                0
+            };
+            let r2_rest_min = if self.r2_max > 0 {
+                self.r2_max
+                    .saturating_add(1)
+                    .min(STICK_CENTER_TRIGGER_REST_MAX)
+            } else {
+                0
+            };
+            Some(StickCenterMeasurement {
+                ls_center_x: (self.ls_x_sum * inv).clamp(32.0, 224.0),
+                ls_center_y: (self.ls_y_sum * inv).clamp(32.0, 224.0),
+                rs_center_x: (self.rs_x_sum * inv).clamp(32.0, 224.0),
+                rs_center_y: (self.rs_y_sum * inv).clamp(32.0, 224.0),
+                l2_rest_min,
+                r2_rest_min,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Aplica los centros de sticks y pisos de gatillos medidos sobre `cal`, preservando los límites
+/// `min/max`/`full_max`, el error de circularidad y los overrides de debounce existentes.
+fn apply_center_measurement(cal: &mut ControllerCalibration, m: StickCenterMeasurement) {
+    cal.ls.center_x = m.ls_center_x;
+    cal.ls.center_y = m.ls_center_y;
+    cal.ls.enabled = true;
+    cal.rs.center_x = m.rs_center_x;
+    cal.rs.center_y = m.rs_center_y;
+    cal.rs.enabled = true;
+    cal.l2.rest_min = m.l2_rest_min;
+    if cal.l2.full_max <= cal.l2.rest_min {
+        cal.l2.full_max = 255;
+    }
+    cal.l2.enabled = true;
+    cal.r2.rest_min = m.r2_rest_min;
+    if cal.r2.full_max <= cal.r2.rest_min {
+        cal.r2.full_max = 255;
+    }
+    cal.r2.enabled = true;
+}
+
+/// Sanea campos flotantes (`center_x/y`, `circularity_error_pct`), límites de ejes/gatillos
+/// y overrides de debounce por botón antes de persistir en `calibrations.toml`.
+fn sanitize_controller_calibration(cal: &mut ControllerCalibration) {
+    fn sanitize_stick(stick: &mut StickCalibration) {
+        stick.center_x = if stick.center_x.is_finite() {
+            stick.center_x.clamp(32.0, 224.0)
+        } else {
+            128.0
+        };
+        stick.center_y = if stick.center_y.is_finite() {
+            stick.center_y.clamp(32.0, 224.0)
+        } else {
+            128.0
+        };
+        stick.circularity_error_pct = if stick.circularity_error_pct.is_finite() {
+            stick.circularity_error_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        if stick.min_x > stick.max_x {
+            std::mem::swap(&mut stick.min_x, &mut stick.max_x);
+        }
+        if stick.min_y > stick.max_y {
+            std::mem::swap(&mut stick.min_y, &mut stick.max_y);
+        }
+    }
+
+    fn sanitize_trigger(trig: &mut TriggerCalibration) {
+        if trig.rest_min > trig.full_max {
+            std::mem::swap(&mut trig.rest_min, &mut trig.full_max);
+        }
+    }
+
+    sanitize_stick(&mut cal.ls);
+    sanitize_stick(&mut cal.rs);
+    sanitize_trigger(&mut cal.l2);
+    sanitize_trigger(&mut cal.r2);
+
+    let overrides = cal.to_debounce_override_array();
+    cal.button_debounce_overrides.clear();
+    for btn in GamepadButton::ALL {
+        if let Some(ms) = overrides[btn.index()] {
+            cal.button_debounce_overrides.insert(
+                button_storage_key(btn).to_string(),
+                ms.min(MAX_BUTTON_DEBOUNCE_OVERRIDE_MS),
+            );
+        }
+    }
+}
+
 /// Estado compartido del motor residente.
 pub struct ApexEngine {
     stop_all: Arc<AtomicBool>,
@@ -1304,6 +1611,7 @@ pub struct ApexEngine {
     profiles_dir: PathBuf,
     settings_path: PathBuf,
     auto_profiles_path: PathBuf,
+    calibrations_path: PathBuf,
     log_path: PathBuf,
     settings: RwLock<AppSettings>,
     settings_save_lock: Mutex<()>,
@@ -1312,6 +1620,9 @@ pub struct ApexEngine {
     profile_version: AtomicU64,
     auto_profiles: RwLock<AutoProfileStore>,
     auto_profiles_version: AtomicU64,
+    calibrations: RwLock<CalibrationStore>,
+    calibrations_save_lock: Mutex<()>,
+    calibration_version: AtomicU64,
     active_foreground_app: RwLock<String>,
     vigem: RwLock<Option<Arc<ViGEmClient>>>,
     hidhide_available: AtomicBool,
@@ -1327,6 +1638,7 @@ pub struct ApexEngine {
     active_paths: Mutex<HashSet<String>>,
     worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
     udp_server: Mutex<Option<UdpServerHandle>>,
+    udp_active_flag: AtomicBool,
     osc_service: Mutex<Option<OscServiceHandle>>,
     logs: RwLock<VecDeque<LogEntry>>,
     log_file_lock: Mutex<()>,
@@ -1351,6 +1663,7 @@ impl ApexEngine {
         let profiles_dir = base_dir.join("profiles");
         let settings_path = base_dir.join("settings.toml");
         let auto_profiles_path = base_dir.join("auto_profiles.toml");
+        let calibrations_path = base_dir.join("calibrations.toml");
         let log_path = base_dir.join("apexpad_rust.log");
         let mut settings = load_settings(&settings_path);
         // Sincronizar con la realidad del Registro HKCU\...\Run para no mostrar estado desfasado.
@@ -1361,6 +1674,7 @@ impl ApexEngine {
         apply_process_priority(settings.process_priority);
         let profiles = ensure_and_load_profiles(&profiles_dir);
         let auto_profiles = load_auto_profiles(&auto_profiles_path);
+        let calibrations = load_calibrations(&calibrations_path);
 
         let vigem = VirtualController::connect_bus().ok();
         let hidhide_ok = if let Some(hh) = HidHideClient::open() {
@@ -1377,6 +1691,7 @@ impl ApexEngine {
             profiles_dir,
             settings_path,
             auto_profiles_path,
+            calibrations_path,
             log_path,
             settings: RwLock::new(settings),
             settings_save_lock: Mutex::new(()),
@@ -1385,6 +1700,9 @@ impl ApexEngine {
             profile_version: AtomicU64::new(1),
             auto_profiles: RwLock::new(auto_profiles),
             auto_profiles_version: AtomicU64::new(1),
+            calibrations: RwLock::new(calibrations),
+            calibrations_save_lock: Mutex::new(()),
+            calibration_version: AtomicU64::new(1),
             active_foreground_app: RwLock::new(String::new()),
             vigem: RwLock::new(vigem),
             hidhide_available: AtomicBool::new(hidhide_ok),
@@ -1400,6 +1718,7 @@ impl ApexEngine {
             active_paths: Mutex::new(HashSet::new()),
             worker_handles: Mutex::new(Vec::new()),
             udp_server: Mutex::new(None),
+            udp_active_flag: AtomicBool::new(false),
             osc_service: Mutex::new(None),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
             log_file_lock: Mutex::new(()),
@@ -1450,6 +1769,56 @@ impl ApexEngine {
         *self.settings.write() = next;
         self.settings_version.fetch_add(1, Ordering::Release);
         Ok(true)
+    }
+
+    /// Normaliza la MAC, sanea la calibración y persiste atómicamente `calibrations.toml` bajo `calibrations_save_lock`.
+    fn save_controller_calibration(
+        &self,
+        mac: &str,
+        mut calibration: ControllerCalibration,
+    ) -> Result<String, String> {
+        let mac_key = normalize_calibration_mac(mac)
+            .ok_or_else(|| format!("Dirección MAC inválida para calibración: '{mac}'"))?;
+        sanitize_controller_calibration(&mut calibration);
+        let _save_guard = self.calibrations_save_lock.lock();
+        let mut next = self.calibrations.read().clone();
+        next.controllers.insert(mac_key.clone(), calibration);
+        save_calibrations(&self.calibrations_path, &next)?;
+        *self.calibrations.write() = next;
+        self.calibration_version.fetch_add(1, Ordering::Release);
+        Ok(mac_key)
+    }
+
+    /// Normaliza la MAC, elimina la calibración almacenada si existe y persiste atómicamente `calibrations.toml`.
+    fn reset_controller_calibration(&self, mac: &str) -> Result<(String, bool), String> {
+        let mac_key = normalize_calibration_mac(mac)
+            .ok_or_else(|| format!("Dirección MAC inválida para calibración: '{mac}'"))?;
+        let _save_guard = self.calibrations_save_lock.lock();
+        let mut next = self.calibrations.read().clone();
+        let removed = next.controllers.remove(&mac_key).is_some();
+        save_calibrations(&self.calibrations_path, &next)?;
+        *self.calibrations.write() = next;
+        self.calibration_version.fetch_add(1, Ordering::Release);
+        Ok((mac_key, removed))
+    }
+
+    /// Aplica una medición de centro de 64 muestras sobre la entrada de `mac_key` preservando límites previos,
+    /// persiste en `calibrations.toml` y devuelve la calibración actualizada junto a la nueva `calibration_version`.
+    fn commit_stick_center_calibration(
+        &self,
+        mac_key: &str,
+        measurement: StickCenterMeasurement,
+    ) -> Result<(ControllerCalibration, u64), String> {
+        let _save_guard = self.calibrations_save_lock.lock();
+        let mut next = self.calibrations.read().clone();
+        let entry = next.controllers.entry(mac_key.to_string()).or_default();
+        apply_center_measurement(entry, measurement);
+        sanitize_controller_calibration(entry);
+        let updated = entry.clone();
+        save_calibrations(&self.calibrations_path, &next)?;
+        *self.calibrations.write() = next;
+        let new_ver = self.calibration_version.fetch_add(1, Ordering::Release) + 1;
+        Ok((updated, new_ver))
     }
 
     /// Devuelve la lista de monitores reales (índice 0 = escritorio virtual) con caché corta de 2 s.
@@ -1593,7 +1962,15 @@ impl ApexEngine {
     }
 
     /// Lanza en un hilo corto no bloqueante la comprobación HTTPS de la última release en GitHub.
+    /// Si `settings.offline_mode` está activo, no realiza ninguna petición de red y deja constancia en estado.
     fn spawn_update_check(self: &Arc<Self>, user_initiated: bool) {
+        if self.settings.read().offline_mode {
+            *self.latest_release_info.write() = Some(OFFLINE_UPDATE_BLOCKED_MSG.to_string());
+            if user_initiated || self.settings.read().verbose_log {
+                self.push_log(OFFLINE_UPDATE_BLOCKED_MSG, false);
+            }
+            return;
+        }
         if self
             .update_check_in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1679,7 +2056,9 @@ impl ApexEngine {
         self.sync_udp_server(&initial_settings);
         self.sync_osc_service(&initial_settings);
         self.sync_permanent_slots();
-        if initial_settings.check_updates_startup {
+        if initial_settings.offline_mode {
+            *self.latest_release_info.write() = Some(OFFLINE_UPDATE_BLOCKED_MSG.to_string());
+        } else if initial_settings.check_updates_startup {
             self.spawn_update_check(false);
         }
 
@@ -1724,6 +2103,7 @@ impl ApexEngine {
             }
         }
         let udp = self.udp_server.lock().take();
+        self.udp_active_flag.store(false, Ordering::Release);
         if let Some(mut handle) = udp {
             handle.stop();
         }
@@ -1960,6 +2340,7 @@ impl ApexEngine {
             output_slots,
             monitors,
             latest_release_info,
+            calibrations: self.calibrations.read().controllers.clone(),
         }
     }
 
@@ -2051,6 +2432,7 @@ impl ApexEngine {
 
     fn sync_udp_server(self: &Arc<Self>, settings: &AppSettings) -> Option<String> {
         let old = self.udp_server.lock().take();
+        self.udp_active_flag.store(false, Ordering::Release);
         if let Some(mut handle) = old {
             handle.stop();
         }
@@ -2072,10 +2454,12 @@ impl ApexEngine {
             Ok(handle) => {
                 let addr = handle.local_addr();
                 *self.udp_server.lock() = Some(handle);
+                self.udp_active_flag.store(true, Ordering::Release);
                 self.push_log(&format!("Servidor UDP DSU activo en {addr}."), false);
                 None
             }
             Err(err) => {
+                self.udp_active_flag.store(false, Ordering::Release);
                 self.push_log(&err, true);
                 Some(err)
             }
@@ -2679,12 +3063,18 @@ impl ApexEngine {
                         }
                         let ctrls: Vec<Arc<ControllerSlotControl>> =
                             self.slots.read().values().cloned().collect();
+                        let mut affected_any_slot = false;
                         for ctrl in ctrls {
                             let matches = ctrl.profile_name.read().eq_ignore_ascii_case(&old_stem);
                             if matches {
                                 *ctrl.profile_name.write() = renamed.name.clone();
                                 ctrl.snapshot.write().profile_name = renamed.name.clone();
+                                ctrl.feedback_dirty.store(true, Ordering::Release);
+                                affected_any_slot = true;
                             }
+                        }
+                        if affected_any_slot {
+                            self.profile_version.fetch_add(1, Ordering::Release);
                         }
 
                         // Actualizar reglas de perfiles automáticos para no dejar referencias huérfanas.
@@ -2747,12 +3137,18 @@ impl ApexEngine {
                             .retain(|p| !p.name.eq_ignore_ascii_case(&stem));
                         let ctrls: Vec<Arc<ControllerSlotControl>> =
                             self.slots.read().values().cloned().collect();
+                        let mut affected_any_slot = false;
                         for ctrl in ctrls {
                             let matches = ctrl.profile_name.read().eq_ignore_ascii_case(&stem);
                             if matches {
                                 *ctrl.profile_name.write() = "Default".to_string();
                                 ctrl.snapshot.write().profile_name = "Default".to_string();
+                                ctrl.feedback_dirty.store(true, Ordering::Release);
+                                affected_any_slot = true;
                             }
+                        }
+                        if affected_any_slot {
+                            self.profile_version.fetch_add(1, Ordering::Release);
                         }
 
                         // Revertir a "Default" y deshabilitar reglas huérfanas en auto_profiles.toml.
@@ -2939,10 +3335,73 @@ impl ApexEngine {
                     }
                 }
             }
+            IpcRequest::CalibrateStickCenter { slot } => {
+                if slot >= MAX_SLOTS {
+                    return IpcResponse::Error {
+                        message: format!("Ranura inválida: {}", slot + 1),
+                    };
+                }
+                let ctrl_opt = self.slots.read().get(&slot).cloned();
+                if let Some(ctrl) = ctrl_opt {
+                    ctrl.calibrate_stick_center_requested
+                        .store(true, Ordering::Release);
+                    let msg = format!(
+                        "Calibrando centro en mando #{}: capturando {} muestras en reposo (mantén los sticks y gatillos sueltos)...",
+                        slot + 1,
+                        STICK_CENTER_CAL_SAMPLES
+                    );
+                    self.set_status(&msg, false);
+                    IpcResponse::Ok { message: msg }
+                } else {
+                    IpcResponse::Error {
+                        message: format!("Ranura #{} sin mando activo", slot + 1),
+                    }
+                }
+            }
+            IpcRequest::SaveControllerCalibration { mac, calibration } => {
+                match self.save_controller_calibration(&mac, calibration) {
+                    Ok(mac_key) => {
+                        let msg = format!("Calibración de hardware guardada para [{mac_key}].");
+                        self.set_status(&msg, false);
+                        IpcResponse::Ok { message: msg }
+                    }
+                    Err(err) => {
+                        self.push_log(&err, true);
+                        IpcResponse::Error { message: err }
+                    }
+                }
+            }
+            IpcRequest::ResetControllerCalibration { mac } => {
+                match self.reset_controller_calibration(&mac) {
+                    Ok((mac_key, removed)) => {
+                        let msg = if removed {
+                            format!("Calibración de hardware restablecida para [{mac_key}].")
+                        } else {
+                            format!(
+                                "Mando [{mac_key}] sin calibración previa; valores de fábrica activos."
+                            )
+                        };
+                        self.set_status(&msg, false);
+                        IpcResponse::Ok { message: msg }
+                    }
+                    Err(err) => {
+                        self.push_log(&err, true);
+                        IpcResponse::Error { message: err }
+                    }
+                }
+            }
             IpcRequest::CheckUpdates => {
-                self.spawn_update_check(true);
-                IpcResponse::Ok {
-                    message: "Comprobando actualizaciones en GitHub...".to_string(),
+                if self.settings.read().offline_mode {
+                    *self.latest_release_info.write() = Some(OFFLINE_UPDATE_BLOCKED_MSG.to_string());
+                    self.push_log(OFFLINE_UPDATE_BLOCKED_MSG, false);
+                    IpcResponse::Ok {
+                        message: OFFLINE_UPDATE_BLOCKED_MSG.to_string(),
+                    }
+                } else {
+                    self.spawn_update_check(true);
+                    IpcResponse::Ok {
+                        message: "Comprobando actualizaciones en GitHub...".to_string(),
+                    }
                 }
             }
             IpcRequest::ClearLogs => {
@@ -2979,9 +3438,11 @@ impl ApexEngine {
                 applied_slots.clear();
             }
 
+            let mut auto_enabled_active = false;
             if self.service_active.load(Ordering::Relaxed) {
                 let store = self.auto_profiles.read().clone();
                 if store.enabled {
+                    auto_enabled_active = true;
                     if let Some(info) = get_foreground_window_info() {
                         let fg_label = if info.window_title.trim().is_empty() {
                             info.exe_name.clone()
@@ -3067,11 +3528,13 @@ impl ApexEngine {
                                     if differs {
                                         *ctrl.profile_name.write() = resolved_profile.clone();
                                         *ctrl.custom_color.write() = None;
+                                        ctrl.feedback_dirty.store(true, Ordering::Release);
                                         ctrl.snapshot.write().profile_name =
                                             resolved_profile.clone();
                                         if slot < MAX_SLOTS {
                                             *self.slot_target_override[slot].lock() = None;
                                         }
+                                        self.profile_version.fetch_add(1, Ordering::Release);
                                         let msg = format!(
                                             "Perfil automático ({}): mando #{} -> \"{}\".",
                                             info.exe_name,
@@ -3108,10 +3571,12 @@ impl ApexEngine {
                                     if differs {
                                         *ctrl.profile_name.write() = "Default".to_string();
                                         *ctrl.custom_color.write() = None;
+                                        ctrl.feedback_dirty.store(true, Ordering::Release);
                                         ctrl.snapshot.write().profile_name = "Default".to_string();
                                         if slot < MAX_SLOTS {
                                             *self.slot_target_override[slot].lock() = None;
                                         }
+                                        self.profile_version.fetch_add(1, Ordering::Release);
                                         let msg = format!(
                                             "Perfil automático: mando #{} restaurado a \"Default\".",
                                             slot + 1
@@ -3141,8 +3606,10 @@ impl ApexEngine {
                 self.restore_auto_paused_slots();
             }
 
-            // 350 ms en pasos de 50 ms para respuesta inmediata a stop_all.
-            for _ in 0..7 {
+            // 350 ms activo o 500 ms en reposo cuando perfiles automáticos está desactivado,
+            // en pasos de 50 ms para respuesta inmediata a stop_all.
+            let sleep_steps = if auto_enabled_active { 7 } else { 10 };
+            for _ in 0..sleep_steps {
                 if self.stop_all.load(Ordering::Relaxed) {
                     break;
                 }
@@ -3335,6 +3802,7 @@ impl ApexEngine {
             accel_bias: RwLock::new([0.0; 3]),
             imu_bias_version: AtomicU64::new(0),
             calibrate_gyro_requested: AtomicBool::new(false),
+            calibrate_stick_center_requested: AtomicBool::new(false),
             disconnect_bt_on_exit: AtomicBool::new(false),
             snapshot: RwLock::new(initial_snapshot),
             dsu_state: RwLock::new(initial_dsu),
@@ -3420,10 +3888,12 @@ impl ApexEngine {
 
         *ctrl.profile_name.write() = next_name.clone();
         *ctrl.custom_color.write() = None;
+        ctrl.feedback_dirty.store(true, Ordering::Release);
         ctrl.snapshot.write().profile_name = next_name.clone();
         if slot < MAX_SLOTS {
             *self.slot_target_override[slot].lock() = None;
         }
+        self.profile_version.fetch_add(1, Ordering::Release);
         if ctrl.linked_profile.load(Ordering::Relaxed)
             && let Some(mac_key) = normalize_mac_key(&ctrl.mac)
         {
@@ -3452,7 +3922,9 @@ impl ApexEngine {
         mut hid: OpenHidDevice,
         ctrl: Arc<ControllerSlotControl>,
     ) {
-        elevate_current_thread();
+        let mut cached_settings_ver = self.settings_version.load(Ordering::Acquire);
+        let mut cached_flags = WorkerSettingsCache::from_settings(&self.settings.read());
+        let mut _gaming_guard = GamingThreadGuard::enter(cached_flags.competitive_low_latency);
 
         if !hid.init_controller_session() {
             self.push_log(
@@ -3465,8 +3937,15 @@ impl ApexEngine {
             );
         }
 
+        // Desacoplar el handle de escritura HID hacia un hilo dedicado `apexpad-out-{slot+1}`
+        // para que el envío de LED/vibración nunca bloquee el bucle de lectura a 1000 Hz.
+        let output_dispatcher = hid
+            .take_output_writer()
+            .and_then(|writer| SlotOutputDispatcher::spawn(Arc::clone(&self), slot, writer));
+
         let initial_profile_name = ctrl.profile_name.read().clone();
         let mut active_profile = self.get_profile(&initial_profile_name);
+        let mut compiled_profile = compile_profile(&active_profile);
         self.maybe_launch_profile_program(&active_profile);
 
         let mut vpad_create_failed = false;
@@ -3520,7 +3999,11 @@ impl ApexEngine {
         };
         let mut ever_sent_output = false;
         if active_profile.enable_output_data_to_ds4 {
-            send_controller_feedback(&hid, last_feedback, active_profile.bt_poll_rate);
+            if let Some(ref dispatcher) = output_dispatcher {
+                dispatcher.publish(last_feedback, active_profile.bt_poll_rate);
+            } else {
+                send_controller_feedback(&hid, last_feedback, active_profile.bt_poll_rate);
+            }
             ever_sent_output = true;
         }
 
@@ -3530,7 +4013,6 @@ impl ApexEngine {
         let mut last_packet_at = worker_started_at;
         let mut ema_latency_ms = 1.0f32;
         let mut last_ui_sync = worker_started_at;
-        let mut last_profile_check = worker_started_at;
         let mut last_monitor_sync = worker_started_at;
         let mut last_write_err_log: Option<Instant> = None;
         let mut cached_profile_ver = self.profile_version.load(Ordering::Acquire);
@@ -3562,9 +4044,21 @@ impl ApexEngine {
         let mut cal_gyro_sum = [0.0f32; 3];
         let mut cal_accel_sum = [0.0f32; 3];
 
-        let mut cached_settings_ver = self.settings_version.load(Ordering::Acquire);
-        let mut cached_flags = WorkerSettingsCache::from_settings(&self.settings.read());
-        let mut cached_monitors = self.get_monitors_cached();
+        let cal_mac_key = normalize_calibration_mac(&hid.mac);
+        let mut cached_cal_ver = self.calibration_version.load(Ordering::Acquire);
+        let mut cached_calibration: Option<ControllerCalibration> = cal_mac_key
+            .as_deref()
+            .and_then(|key| self.calibrations.read().controllers.get(key).cloned());
+        let mut cached_debounce_overrides: [Option<u16>; 18] = cached_calibration
+            .as_ref()
+            .map_or([None; 18], ControllerCalibration::to_debounce_override_array);
+        let mut stick_center_cal = StickCenterCalibrator::default();
+
+        let mut cached_monitors = if active_profile.abs_mouse_enabled {
+            self.get_monitors_cached()
+        } else {
+            Vec::new()
+        };
         let is_switch_family = matches!(
             hid.info.kind,
             ControllerKind::SwitchPro | ControllerKind::JoyConL | ControllerKind::JoyConR
@@ -3572,6 +4066,9 @@ impl ApexEngine {
 
         let sync_profile_transition = |latest: ProfileConfig,
                                        active_profile: &mut ProfileConfig,
+                                       compiled_profile: &mut CompiledProfile,
+                                       cached_monitors: &mut Vec<MonitorInfo>,
+                                       last_monitor_sync: &mut Instant,
                                        vpad_create_failed: &mut bool,
                                        last_attempted_target: &mut Option<OutputTargetKind>,
                                        axis_runtime: &mut AxisRuntimeState,
@@ -3585,8 +4082,10 @@ impl ApexEngine {
                                        touchpad_runtime_enabled: &mut bool,
                                        prev_tp_toggle_combo: &mut bool| {
             let profile_switched = !latest.name.eq_ignore_ascii_case(&active_profile.name);
-            let axes_changed =
-                latest.ls_axis != active_profile.ls_axis || latest.rs_axis != active_profile.rs_axis;
+            let axes_changed = latest.ls_axis != active_profile.ls_axis
+                || latest.rs_axis != active_profile.rs_axis
+                || latest.l2_axis != active_profile.l2_axis
+                || latest.r2_axis != active_profile.r2_axis;
             if profile_switched || axes_changed {
                 axis_runtime.reset();
             }
@@ -3626,6 +4125,12 @@ impl ApexEngine {
                 *gyro_filter_params = (latest.gyro_min_cutoff, latest.gyro_beta);
             }
 
+            if latest.abs_mouse_enabled && cached_monitors.is_empty() {
+                *cached_monitors = self.get_monitors_cached();
+                *last_monitor_sync = Instant::now();
+            }
+
+            *compiled_profile = compile_profile(&latest);
             *active_profile = latest;
         };
 
@@ -3637,28 +4142,36 @@ impl ApexEngine {
             if cur_settings_ver != cached_settings_ver {
                 cached_settings_ver = cur_settings_ver;
                 let prev_swipe = cached_flags.swipe_touchpad_switch_profile;
+                let prev_competitive = cached_flags.competitive_low_latency;
                 cached_flags = WorkerSettingsCache::from_settings(&self.settings.read());
                 if prev_swipe && !cached_flags.swipe_touchpad_switch_profile {
                     swipe_detector.reset();
                 }
+                if prev_competitive != cached_flags.competitive_low_latency {
+                    // Revertir el guardia anterior antes de entrar con la nueva prioridad en el mismo hilo.
+                    drop(_gaming_guard);
+                    _gaming_guard = GamingThreadGuard::enter(cached_flags.competitive_low_latency);
+                }
             }
 
-            if last_monitor_sync.elapsed() >= MONITORS_CACHE_TTL {
+            if active_profile.abs_mouse_enabled
+                && last_monitor_sync.elapsed() >= MONITORS_CACHE_TTL
+            {
                 last_monitor_sync = Instant::now();
                 cached_monitors = self.get_monitors_cached();
             }
 
             let cur_profile_ver = self.profile_version.load(Ordering::Acquire);
-            if cur_profile_ver != cached_profile_ver
-                || last_profile_check.elapsed() >= Duration::from_millis(150)
-            {
+            if cur_profile_ver != cached_profile_ver {
                 cached_profile_ver = cur_profile_ver;
-                last_profile_check = Instant::now();
                 let wanted_name = ctrl.profile_name.read().clone();
                 let latest = self.get_profile(&wanted_name);
                 sync_profile_transition(
                     latest,
                     &mut active_profile,
+                    &mut compiled_profile,
+                    &mut cached_monitors,
+                    &mut last_monitor_sync,
                     &mut vpad_create_failed,
                     &mut last_attempted_target,
                     &mut axis_runtime,
@@ -3674,8 +4187,20 @@ impl ApexEngine {
                 );
             }
 
+            let cur_cal_ver = self.calibration_version.load(Ordering::Acquire);
+            if cur_cal_ver != cached_cal_ver {
+                cached_cal_ver = cur_cal_ver;
+                cached_calibration = cal_mac_key
+                    .as_deref()
+                    .and_then(|key| self.calibrations.read().controllers.get(key).cloned());
+                cached_debounce_overrides = cached_calibration
+                    .as_ref()
+                    .map_or([None; 18], ControllerCalibration::to_debounce_override_array);
+                axis_runtime.reset();
+            }
+
             match hid.read_report(&mut read_buf, HID_READ_TIMEOUT_MS) {
-                HidReadOutcome::Ok(n) if n > 0 => {
+                HidReadOutcome::Ok(mut n) if n > 0 => {
                     // En mandos Switch/Joy-Con los reportes 0x21 (ACK subcomando) y 0x81 (handshake USB) no son errores.
                     if is_switch_family && matches!(read_buf[0], 0x21 | 0x81) {
                         continue;
@@ -3684,6 +4209,19 @@ impl ApexEngine {
                     let now = Instant::now();
                     let dt_ms = (now - last_packet_at).as_secs_f32() * 1000.0;
                     last_packet_at = now;
+
+                    // Ante un pico de CPU (> 8 ms), drenar hasta 3 reportes atrasados para procesar la trama más reciente.
+                    if dt_ms > DRAIN_SPIKE_THRESHOLD_MS
+                        && let Some(newer_n) =
+                            hid.drain_pending_report(&mut read_buf, DRAIN_MAX_PENDING_REPORTS)
+                        && newer_n > 0
+                    {
+                        n = newer_n;
+                        if is_switch_family && matches!(read_buf[0], 0x21 | 0x81) {
+                            continue;
+                        }
+                    }
+
                     if dt_ms > 0.05 && dt_ms < 200.0 {
                         ema_latency_ms = ema_latency_ms * 0.90 + dt_ms * 0.10;
                     }
@@ -3792,11 +4330,15 @@ impl ApexEngine {
                     if let Some(target_prof) = load_profile_target
                         && self.select_profile_for_slot(slot, &target_prof).is_ok()
                     {
+                        cached_profile_ver = self.profile_version.load(Ordering::Acquire);
                         let wanted_name = ctrl.profile_name.read().clone();
                         let latest = self.get_profile(&wanted_name);
                         sync_profile_transition(
                             latest,
                             &mut active_profile,
+                            &mut compiled_profile,
+                            &mut cached_monitors,
+                            &mut last_monitor_sync,
                             &mut vpad_create_failed,
                             &mut last_attempted_target,
                             &mut axis_runtime,
@@ -3946,11 +4488,15 @@ impl ApexEngine {
                         )
                     {
                         self.cycle_slot_profile(slot, &ctrl, dir);
+                        cached_profile_ver = self.profile_version.load(Ordering::Acquire);
                         let wanted_name = ctrl.profile_name.read().clone();
                         let latest = self.get_profile(&wanted_name);
                         sync_profile_transition(
                             latest,
                             &mut active_profile,
+                            &mut compiled_profile,
+                            &mut cached_monitors,
+                            &mut last_monitor_sync,
                             &mut vpad_create_failed,
                             &mut last_attempted_target,
                             &mut axis_runtime,
@@ -3966,9 +4512,75 @@ impl ApexEngine {
                         );
                     }
 
-                    // Mapeo de ejes/gatillos/debouncing + remapeo extendido (mando, teclado VK y ratón).
-                    let mapped_base = map_controller_state_with_runtime(
+                    // Captura de centro de sticks y piso de gatillos (64 muestras crudas en reposo).
+                    if ctrl.calibrate_stick_center_requested.load(Ordering::Acquire)
+                        && ctrl
+                            .calibrate_stick_center_requested
+                            .swap(false, Ordering::AcqRel)
+                    {
+                        stick_center_cal.start();
+                    }
+                    if let Some(m) = stick_center_cal.push(&raw_state) {
+                        if let Some(ref mac_key) = cal_mac_key {
+                            match self.commit_stick_center_calibration(mac_key, m) {
+                                Ok((updated_cal, new_ver)) => {
+                                    cached_cal_ver = new_ver;
+                                    cached_debounce_overrides =
+                                        updated_cal.to_debounce_override_array();
+                                    cached_calibration = Some(updated_cal);
+                                    axis_runtime.reset();
+                                    let msg = format!(
+                                        "Mando #{} [{mac_key}]: centro calibrado LS=({:.1},{:.1}) RS=({:.1},{:.1}) L2_min={} R2_min={}.",
+                                        slot + 1,
+                                        m.ls_center_x,
+                                        m.ls_center_y,
+                                        m.rs_center_x,
+                                        m.rs_center_y,
+                                        m.l2_rest_min,
+                                        m.r2_rest_min,
+                                    );
+                                    self.set_status(&msg, false);
+                                }
+                                Err(err) => {
+                                    self.push_log(
+                                        &format!(
+                                            "Mando #{} [{mac_key}]: error guardando calibración de centro ({err}).",
+                                            slot + 1
+                                        ),
+                                        true,
+                                    );
+                                }
+                            }
+                        } else {
+                            let mut local_cal = cached_calibration.take().unwrap_or_default();
+                            apply_center_measurement(&mut local_cal, m);
+                            sanitize_controller_calibration(&mut local_cal);
+                            cached_debounce_overrides = local_cal.to_debounce_override_array();
+                            cached_calibration = Some(local_cal);
+                            axis_runtime.reset();
+                            self.push_log(
+                                &format!(
+                                    "Mando #{}: MAC inválida ('{}'); centro LS=({:.1},{:.1}) RS=({:.1},{:.1}) L2_min={} R2_min={} aplicado solo en memoria.",
+                                    slot + 1,
+                                    hid.mac,
+                                    m.ls_center_x,
+                                    m.ls_center_y,
+                                    m.rs_center_x,
+                                    m.rs_center_y,
+                                    m.l2_rest_min,
+                                    m.r2_rest_min,
+                                ),
+                                true,
+                            );
+                        }
+                    }
+
+                    // Mapeo zero-alloc con calibración física, overrides de debounce, Rapid Trigger y remapeo extendido.
+                    let mapped_base = map_controller_state_calibrated(
                         &raw_state,
+                        cached_calibration.as_ref(),
+                        &cached_debounce_overrides,
+                        &compiled_profile,
                         &active_profile,
                         &mut axis_runtime,
                         elapsed_ms,
@@ -4130,18 +4742,20 @@ impl ApexEngine {
                             }
                         };
 
-                    dsu_packet_counter = dsu_packet_counter.wrapping_add(1);
-                    if dsu_packet_counter == 0 {
-                        dsu_packet_counter = 1;
+                    if self.udp_active_flag.load(Ordering::Relaxed) {
+                        dsu_packet_counter = dsu_packet_counter.wrapping_add(1);
+                        if dsu_packet_counter == 0 {
+                            dsu_packet_counter = 1;
+                        }
+                        update_dsu_pad_state(
+                            &mut ctrl.dsu_state.write(),
+                            &mapped,
+                            dsu_packet_counter,
+                            elapsed_us,
+                            accel_g,
+                            gyro_dps,
+                        );
                     }
-                    update_dsu_pad_state(
-                        &mut ctrl.dsu_state.write(),
-                        &mapped,
-                        dsu_packet_counter,
-                        elapsed_us,
-                        accel_g,
-                        gyro_dps,
-                    );
 
                     let testing_rumble =
                         elapsed_ms < ctrl.test_rumble_until_ms.load(Ordering::Acquire);
@@ -4193,12 +4807,21 @@ impl ApexEngine {
                         if need_send
                             && (forced_dirty || last_output_sent.elapsed() >= Duration::from_millis(8))
                         {
-                            if send_controller_feedback(&hid, feedback, active_profile.bt_poll_rate) {
+                            if let Some(ref dispatcher) = output_dispatcher {
+                                dispatcher.publish(feedback, active_profile.bt_poll_rate);
+                                last_feedback = feedback;
+                                last_output_sent = now;
+                                ever_sent_output = true;
+                            } else if send_controller_feedback(
+                                &hid,
+                                feedback,
+                                active_profile.bt_poll_rate,
+                            ) {
                                 last_feedback = feedback;
                                 last_output_sent = now;
                                 ever_sent_output = true;
                             } else if last_write_err_log
-                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                .is_none_or(|t| t.elapsed() >= OUTPUT_WRITE_ERR_THROTTLE)
                             {
                                 last_write_err_log = Some(now);
                                 self.push_log(
@@ -4301,15 +4924,21 @@ impl ApexEngine {
         // Liberar determinísticamente teclas VK, botones de ratón, vibración y handles antes de cortar BT.
         ext_output.release_all(send_keyboard_vk, send_mouse_button, send_mouse_middle_button);
         touch_mouse.release_with(send_mouse_button);
-        if ever_sent_output && active_profile.enable_output_data_to_ds4 {
-            let stop_fb = HapticFeedback {
-                rumble_right_fast: 0,
-                rumble_left_slow: 0,
-                lightbar: last_feedback.lightbar,
-                flash_on: 0,
-                flash_off: 0,
-            };
-            send_controller_feedback(&hid, stop_fb, active_profile.bt_poll_rate);
+        let final_stop_feedback = (ever_sent_output && active_profile.enable_output_data_to_ds4)
+            .then_some((
+                HapticFeedback {
+                    rumble_right_fast: 0,
+                    rumble_left_slow: 0,
+                    lightbar: last_feedback.lightbar,
+                    flash_on: 0,
+                    flash_off: 0,
+                },
+                active_profile.bt_poll_rate,
+            ));
+        if let Some(dispatcher) = output_dispatcher {
+            dispatcher.shutdown_and_join(final_stop_feedback);
+        } else if let Some((stop_fb, bt_poll_rate)) = final_stop_feedback {
+            send_controller_feedback(&hid, stop_fb, bt_poll_rate);
         }
         ctrl.dsu_state.write().connected = false;
 
@@ -4385,6 +5014,14 @@ impl ApexEngine {
                 message: clean.clone(),
                 warning,
             });
+        }
+
+        let skip_disk_io = {
+            let s = self.settings.read();
+            s.competitive_low_latency && !s.verbose_log && !warning
+        } && !self.slots.read().is_empty();
+        if skip_disk_io {
+            return;
         }
 
         let level = if warning { "WARN" } else { "INFO" };
@@ -5466,5 +6103,523 @@ mod tests {
         assert!(newer && info.contains("v1.0.2") && info.contains(CURRENT_RUST_VERSION));
         let (_, same_newer) = format_release_check_info("v0.2.0");
         assert!(!same_newer);
+    }
+
+    #[test]
+    fn coalescing_output_channel_keeps_latest_value_and_closes_cleanly() {
+        let ch = CoalescingOutputChannel::new();
+
+        // Varias publicaciones antes de que consuma el escritor deben coalescer al último valor.
+        let fb1 = HapticFeedback {
+            rumble_right_fast: 10,
+            rumble_left_slow: 20,
+            lightbar: RgbColor::new(1, 2, 3),
+            flash_on: 0,
+            flash_off: 0,
+        };
+        let fb2 = HapticFeedback {
+            rumble_right_fast: 120,
+            rumble_left_slow: 240,
+            lightbar: RgbColor::new(255, 128, 0),
+            flash_on: 0,
+            flash_off: 0,
+        };
+        ch.publish(fb1, 4);
+        ch.publish(fb2, 0);
+
+        let delivered = Arc::new(Mutex::new(Vec::<(HapticFeedback, u8)>::new()));
+        let delivered_bg = Arc::clone(&delivered);
+        let state = Arc::clone(&ch.state);
+        let stop = Arc::clone(&ch.stop);
+
+        let worker = thread::spawn(move || {
+            CoalescingOutputChannel::run_consumer_loop(state, stop, |fb, poll| {
+                delivered_bg.lock().push((fb, poll));
+            });
+        });
+
+        // Esperar hasta que el hilo consumidor recoja el valor coalescido.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while delivered.lock().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*delivered.lock(), vec![(fb2, 0)]);
+
+        // Publicar feedback neutro final y cerrar: debe entregarse antes de salir limpiamente.
+        let stop_fb = HapticFeedback {
+            rumble_right_fast: 0,
+            rumble_left_slow: 0,
+            lightbar: fb2.lightbar,
+            flash_on: 0,
+            flash_off: 0,
+        };
+        ch.publish(stop_fb, 0);
+        ch.close();
+        worker.join().expect("el hilo consumidor debe terminar limpiamente al cerrar");
+
+        assert_eq!(*delivered.lock(), vec![(fb2, 0), (stop_fb, 0)]);
+    }
+
+    fn build_test_engine(dir: &Path, settings: AppSettings) -> Arc<ApexEngine> {
+        Arc::new(ApexEngine {
+            stop_all: Arc::new(AtomicBool::new(false)),
+            shutdown_done: AtomicBool::new(false),
+            service_active: AtomicBool::new(true),
+            profiles_dir: dir.join("profiles"),
+            settings_path: dir.join("settings.toml"),
+            auto_profiles_path: dir.join("auto_profiles.toml"),
+            calibrations_path: dir.join("calibrations.toml"),
+            log_path: dir.join("apexpad_rust.log"),
+            settings: RwLock::new(settings),
+            settings_save_lock: Mutex::new(()),
+            settings_version: AtomicU64::new(1),
+            profiles: RwLock::new(vec![ProfileConfig::default_x360()]),
+            profile_version: AtomicU64::new(1),
+            auto_profiles: RwLock::new(AutoProfileStore::default()),
+            auto_profiles_version: AtomicU64::new(1),
+            calibrations: RwLock::new(CalibrationStore::default()),
+            calibrations_save_lock: Mutex::new(()),
+            calibration_version: AtomicU64::new(1),
+            active_foreground_app: RwLock::new(String::new()),
+            vigem: RwLock::new(None),
+            hidhide_available: AtomicBool::new(false),
+            slots: RwLock::new(HashMap::new()),
+            permanent_vpads: std::array::from_fn(|_| Mutex::new(None)),
+            slot_paused: std::array::from_fn(|_| AtomicBool::new(false)),
+            auto_slot_paused: std::array::from_fn(|_| AtomicBool::new(false)),
+            slot_target_override: std::array::from_fn(|_| Mutex::new(None)),
+            monitors_cache: Mutex::new(None),
+            latest_release_info: RwLock::new(None),
+            update_check_in_flight: AtomicBool::new(false),
+            notif_tx: None,
+            active_paths: Mutex::new(HashSet::new()),
+            worker_handles: Mutex::new(Vec::new()),
+            udp_server: Mutex::new(None),
+            udp_active_flag: AtomicBool::new(false),
+            osc_service: Mutex::new(None),
+            logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
+            log_file_lock: Mutex::new(()),
+            last_status: RwLock::new(String::new()),
+            started_at: Instant::now(),
+        })
+    }
+
+    #[test]
+    fn offline_mode_blocks_network_update_check_and_reports_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "apexpad_offline_check_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = AppSettings::default();
+        assert!(settings.offline_mode);
+        settings.offline_mode = true;
+
+        let engine = build_test_engine(&dir, settings);
+
+        // 1. Llamada directa a spawn_update_check no debe lanzar petición en vuelo ni red.
+        engine.spawn_update_check(true);
+        assert!(
+            !engine.update_check_in_flight.load(Ordering::Acquire),
+            "offline_mode no debe marcar update_check_in_flight"
+        );
+        assert_eq!(
+            engine.latest_release_info.read().as_deref(),
+            Some(OFFLINE_UPDATE_BLOCKED_MSG)
+        );
+        assert!(
+            engine
+                .logs
+                .read()
+                .iter()
+                .any(|entry| entry.message == OFFLINE_UPDATE_BLOCKED_MSG && !entry.warning)
+        );
+
+        // 2. Solicitud IPC CheckUpdates debe responder inmediatamente con el estado offline sin red.
+        let noop_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let resp = engine.handle_ipc_request(IpcRequest::CheckUpdates, &noop_exit);
+        match resp {
+            IpcResponse::Ok { message } => assert_eq!(message, OFFLINE_UPDATE_BLOCKED_MSG),
+            other => panic!("respuesta inesperada en CheckUpdates offline: {other:?}"),
+        }
+        assert!(!engine.update_check_in_flight.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_settings_cache_mirrors_offline_and_competitive_flags() {
+        let defaults = AppSettings::default();
+        let cached_default = WorkerSettingsCache::from_settings(&defaults);
+        assert!(cached_default.offline_mode);
+        assert!(cached_default.competitive_low_latency);
+        assert_eq!(cached_default.flash_high_latency, defaults.flash_high_latency);
+        assert_eq!(
+            cached_default.flash_high_latency_ms,
+            defaults.flash_high_latency_ms as f32
+        );
+        assert_eq!(cached_default.use_udp_smoothing, defaults.use_udp_smoothing);
+        assert_eq!(
+            cached_default.swipe_touchpad_switch_profile,
+            defaults.swipe_touchpad_switch_profile
+        );
+        assert_eq!(cached_default.quick_charge, defaults.quick_charge);
+        assert_eq!(cached_default.abs_mouse_monitor, defaults.abs_mouse_monitor);
+        assert_eq!(
+            cached_default.osc_interpreting_monitoring,
+            defaults.osc_interpreting_monitoring
+        );
+        assert_eq!(cached_default.verbose_log, defaults.verbose_log);
+
+        let custom = AppSettings {
+            offline_mode: false,
+            competitive_low_latency: false,
+            verbose_log: true,
+            quick_charge: true,
+            abs_mouse_monitor: 2,
+            ..AppSettings::default()
+        };
+        let cached_custom = WorkerSettingsCache::from_settings(&custom);
+        assert!(!cached_custom.offline_mode);
+        assert!(!cached_custom.competitive_low_latency);
+        assert!(cached_custom.verbose_log);
+        assert!(cached_custom.quick_charge);
+        assert_eq!(cached_custom.abs_mouse_monitor, 2);
+    }
+
+    #[test]
+    fn stick_center_calibrator_averages_64_samples_and_preserves_existing_bounds() {
+        let mut calibrator = StickCenterCalibrator::default();
+        let rest_sample = ControllerState {
+            lx: 133,
+            ly: 124,
+            rx: 122,
+            ry: 135,
+            l2: 4,
+            r2: 0,
+            ..ControllerState::default()
+        };
+
+        // Sin iniciar captura, no debe emitir resultado.
+        assert_eq!(calibrator.push(&rest_sample), None);
+
+        calibrator.start();
+        for _ in 0..(STICK_CENTER_CAL_SAMPLES - 1) {
+            assert_eq!(calibrator.push(&rest_sample), None);
+        }
+        let measured = calibrator
+            .push(&rest_sample)
+            .expect("la muestra 64 debe completar la calibración de centro");
+        assert!((measured.ls_center_x - 133.0).abs() < 1e-6);
+        assert!((measured.ls_center_y - 124.0).abs() < 1e-6);
+        assert!((measured.rs_center_x - 122.0).abs() < 1e-6);
+        assert!((measured.rs_center_y - 135.0).abs() < 1e-6);
+        // L2_rest=4 (>0) suma +1 de margen -> 5; R2_rest=0 se mantiene en 0.
+        assert_eq!(measured.l2_rest_min, 5);
+        assert_eq!(measured.r2_rest_min, 0);
+        // Muestras posteriores tras completar ya no disparan.
+        assert_eq!(calibrator.push(&rest_sample), None);
+
+        // El margen de reposo de gatillos debe acotarse siempre a <= 64.
+        calibrator.start();
+        let high_rest = ControllerState {
+            lx: 128,
+            ly: 128,
+            rx: 128,
+            ry: 128,
+            l2: 95,
+            r2: 64,
+            ..ControllerState::default()
+        };
+        let mut capped = None;
+        for _ in 0..STICK_CENTER_CAL_SAMPLES {
+            capped = calibrator.push(&high_rest);
+        }
+        let capped = capped.expect("debe completar segunda captura");
+        assert_eq!(capped.l2_rest_min, STICK_CENTER_TRIGGER_REST_MAX);
+        assert_eq!(capped.r2_rest_min, STICK_CENTER_TRIGGER_REST_MAX);
+
+        // Aplicar centros medidos sobre una calibración previa con barrido 360° preserva min/max y overrides.
+        let mut existing = ControllerCalibration {
+            ls: StickCalibration {
+                enabled: false,
+                center_x: 128.0,
+                center_y: 128.0,
+                min_x: 11,
+                max_x: 245,
+                min_y: 9,
+                max_y: 247,
+                circularity_error_pct: 1.8,
+            },
+            rs: StickCalibration {
+                enabled: false,
+                center_x: 128.0,
+                center_y: 128.0,
+                min_x: 7,
+                max_x: 249,
+                min_y: 5,
+                max_y: 251,
+                circularity_error_pct: 2.2,
+            },
+            l2: TriggerCalibration {
+                enabled: false,
+                rest_min: 0,
+                full_max: 238,
+            },
+            r2: TriggerCalibration {
+                enabled: false,
+                rest_min: 0,
+                full_max: 242,
+            },
+            ..ControllerCalibration::default()
+        };
+        existing.set_button_debounce_override(GamepadButton::Triangle, Some(18));
+
+        apply_center_measurement(&mut existing, measured);
+
+        assert!(existing.ls.enabled && existing.rs.enabled);
+        assert!(existing.l2.enabled && existing.r2.enabled);
+        assert!((existing.ls.center_x - 133.0).abs() < 1e-6);
+        assert!((existing.ls.center_y - 124.0).abs() < 1e-6);
+        assert!((existing.rs.center_x - 122.0).abs() < 1e-6);
+        assert!((existing.rs.center_y - 135.0).abs() < 1e-6);
+        assert_eq!(
+            (existing.ls.min_x, existing.ls.max_x, existing.ls.min_y, existing.ls.max_y),
+            (11, 245, 9, 247)
+        );
+        assert_eq!(
+            (existing.rs.min_x, existing.rs.max_x, existing.rs.min_y, existing.rs.max_y),
+            (7, 249, 5, 251)
+        );
+        assert!((existing.ls.circularity_error_pct - 1.8).abs() < 1e-6);
+        assert!((existing.rs.circularity_error_pct - 2.2).abs() < 1e-6);
+        assert_eq!((existing.l2.rest_min, existing.l2.full_max), (5, 238));
+        assert_eq!((existing.r2.rest_min, existing.r2.full_max), (0, 242));
+        assert_eq!(existing.button_debounce_override(GamepadButton::Triangle), Some(18));
+        assert_eq!(existing.ls.apply(133, 124), (128, 128));
+        assert_eq!(existing.rs.apply(122, 135), (128, 128));
+        assert_eq!(existing.l2.apply(4), 0);
+        assert_eq!(existing.r2.apply(0), 0);
+    }
+
+    #[test]
+    fn calibration_ipc_validates_mac_sanitizes_floats_persists_and_resets() {
+        let dir = std::env::temp_dir().join(format!(
+            "apexpad_cal_ipc_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = build_test_engine(&dir, AppSettings::default());
+        let noop_exit: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        // 1. CalibrateStickCenter en ranura vacía o fuera de rango responde Error.
+        assert!(matches!(
+            engine.handle_ipc_request(IpcRequest::CalibrateStickCenter { slot: 0 }, &noop_exit),
+            IpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            engine.handle_ipc_request(
+                IpcRequest::CalibrateStickCenter { slot: MAX_SLOTS },
+                &noop_exit
+            ),
+            IpcResponse::Error { .. }
+        ));
+
+        // Con mando activo en ranura 0, marca calibrate_stick_center_requested y responde Ok.
+        let slot_ctrl = Arc::new(ControllerSlotControl {
+            device_path: "mock://slot0".to_string(),
+            kind: ControllerKind::DualShock4V2,
+            mac: "AA:BB:CC:DD:EE:FF".to_string(),
+            profile_name: RwLock::new("Default".to_string()),
+            linked_profile: AtomicBool::new(false),
+            custom_color: RwLock::new(None),
+            preview_color: RwLock::new(None),
+            feedback_dirty: AtomicBool::new(false),
+            hidden_instance_id: Mutex::new(None),
+            test_rumble_until_ms: AtomicU64::new(0),
+            test_rumble_heavy: AtomicU8::new(0),
+            test_rumble_light: AtomicU8::new(0),
+            osc_injected_mask: AtomicU32::new(0),
+            gyro_bias: RwLock::new([0.0; 3]),
+            accel_bias: RwLock::new([0.0; 3]),
+            imu_bias_version: AtomicU64::new(0),
+            calibrate_gyro_requested: AtomicBool::new(false),
+            calibrate_stick_center_requested: AtomicBool::new(false),
+            disconnect_bt_on_exit: AtomicBool::new(false),
+            snapshot: RwLock::new(ControllerSnapshot {
+                slot: 0,
+                kind: ControllerKind::DualShock4V2,
+                mac: "AA:BB:CC:DD:EE:FF".to_string(),
+                connection: ConnectionType::Usb,
+                output_target: OutputTargetKind::Xbox360,
+                battery: 100,
+                charging: false,
+                latency_ms: 1.0,
+                poll_hz: 1000,
+                hidhide_hidden: false,
+                linked_profile: false,
+                profile_name: "Default".to_string(),
+                lightbar: RgbColor::new(8, 145, 178),
+                lx: 128,
+                ly: 128,
+                rx: 128,
+                ry: 128,
+                l2: 0,
+                r2: 0,
+                raw_lx: 128,
+                raw_ly: 128,
+                raw_rx: 128,
+                raw_ry: 128,
+                raw_l2: 0,
+                raw_r2: 0,
+                gyro: [0, 0, 0],
+                accel: [0, 0, 0],
+                touch0_active: false,
+                touch0_x: 0,
+                touch0_y: 0,
+                touch1_active: false,
+                touch1_x: 0,
+                touch1_y: 0,
+                buttons_mask: 0,
+            }),
+            dsu_state: RwLock::new(DsuPadState::default()),
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+        engine.slots.write().insert(0, Arc::clone(&slot_ctrl));
+
+        match engine.handle_ipc_request(IpcRequest::CalibrateStickCenter { slot: 0 }, &noop_exit) {
+            IpcResponse::Ok { message } => {
+                assert!(message.contains("64"), "mensaje esperado con 64 muestras: {message}");
+            }
+            other => panic!("respuesta inesperada en CalibrateStickCenter: {other:?}"),
+        }
+        assert!(slot_ctrl.calibrate_stick_center_requested.load(Ordering::Acquire));
+
+        // 2. MACs inválidas se rechazan en guardado y reseteo sin alterar versión ni disco.
+        for bad_mac in ["", "not-a-mac", "AA:BB:CC", "ZZ:11:22:33:44:55"] {
+            assert!(matches!(
+                engine.handle_ipc_request(
+                    IpcRequest::SaveControllerCalibration {
+                        mac: bad_mac.to_string(),
+                        calibration: ControllerCalibration::default(),
+                    },
+                    &noop_exit,
+                ),
+                IpcResponse::Error { .. }
+            ));
+            assert!(matches!(
+                engine.handle_ipc_request(
+                    IpcRequest::ResetControllerCalibration {
+                        mac: bad_mac.to_string(),
+                    },
+                    &noop_exit,
+                ),
+                IpcResponse::Error { .. }
+            ));
+        }
+        assert_eq!(engine.calibration_version.load(Ordering::Acquire), 1);
+        assert!(engine.snapshot().calibrations.is_empty());
+
+        // 3. Guardado con MAC sin normalizar y flotantes hostiles sanea, persiste e incrementa versión.
+        let mut hostile_cal = ControllerCalibration {
+            ls: StickCalibration {
+                enabled: true,
+                center_x: f32::NAN,
+                center_y: f32::INFINITY,
+                min_x: 240,
+                max_x: 20,
+                min_y: 8,
+                max_y: 248,
+                circularity_error_pct: f32::NEG_INFINITY,
+            },
+            rs: StickCalibration {
+                enabled: true,
+                center_x: 126.5,
+                center_y: 130.5,
+                min_x: 10,
+                max_x: 246,
+                min_y: 12,
+                max_y: 244,
+                circularity_error_pct: 1.5,
+            },
+            l2: TriggerCalibration {
+                enabled: true,
+                rest_min: 240,
+                full_max: 10,
+            },
+            r2: TriggerCalibration {
+                enabled: true,
+                rest_min: 2,
+                full_max: 250,
+            },
+            ..ControllerCalibration::default()
+        };
+        hostile_cal.button_debounce_overrides.insert("a".to_string(), 250);
+        hostile_cal.set_button_debounce_override(GamepadButton::Triangle, Some(0));
+
+        assert!(matches!(
+            engine.handle_ipc_request(
+                IpcRequest::SaveControllerCalibration {
+                    mac: "  aa-bb-cc-dd-ee-ff  ".to_string(),
+                    calibration: hostile_cal,
+                },
+                &noop_exit,
+            ),
+            IpcResponse::Ok { .. }
+        ));
+        assert_eq!(engine.calibration_version.load(Ordering::Acquire), 2);
+
+        let snap = engine.snapshot();
+        let saved = snap
+            .calibrations
+            .get("AA:BB:CC:DD:EE:FF")
+            .expect("la calibración debe publicarse en EngineSnapshot con MAC normalizada");
+        assert!((saved.ls.center_x - 128.0).abs() < 1e-6);
+        assert!((saved.ls.center_y - 128.0).abs() < 1e-6);
+        assert!(saved.ls.circularity_error_pct.abs() < 1e-6);
+        assert_eq!((saved.ls.min_x, saved.ls.max_x), (20, 240));
+        assert_eq!((saved.l2.rest_min, saved.l2.full_max), (10, 240));
+        assert_eq!(saved.button_debounce_override(GamepadButton::Cross), Some(200));
+        assert_eq!(saved.button_debounce_override(GamepadButton::Triangle), Some(0));
+
+        let loaded = load_calibrations(&engine.calibrations_path);
+        assert_eq!(loaded.controllers.get("AA:BB:CC:DD:EE:FF"), Some(saved));
+
+        // 4. commit_stick_center_calibration actualiza centros preservando límites y overrides previos.
+        let (committed, new_ver) = engine
+            .commit_stick_center_calibration(
+                "AA:BB:CC:DD:EE:FF",
+                StickCenterMeasurement {
+                    ls_center_x: 133.0,
+                    ls_center_y: 124.0,
+                    rs_center_x: 122.0,
+                    rs_center_y: 135.0,
+                    l2_rest_min: 5,
+                    r2_rest_min: 0,
+                },
+            )
+            .expect("commit_stick_center_calibration debe persistir");
+        assert_eq!(new_ver, 3);
+        assert_eq!(engine.calibration_version.load(Ordering::Acquire), 3);
+        assert!((committed.ls.center_x - 133.0).abs() < 1e-6);
+        assert_eq!((committed.ls.min_x, committed.ls.max_x), (20, 240));
+        assert_eq!((committed.l2.rest_min, committed.l2.full_max), (5, 240));
+        assert_eq!(committed.button_debounce_override(GamepadButton::Cross), Some(200));
+
+        // 5. ResetControllerCalibration con otro formato de MAC elimina entrada en RAM y disco.
+        assert!(matches!(
+            engine.handle_ipc_request(
+                IpcRequest::ResetControllerCalibration {
+                    mac: "aabbccddeeff".to_string(),
+                },
+                &noop_exit,
+            ),
+            IpcResponse::Ok { .. }
+        ));
+        assert_eq!(engine.calibration_version.load(Ordering::Acquire), 4);
+        assert!(engine.snapshot().calibrations.is_empty());
+        assert!(load_calibrations(&engine.calibrations_path).controllers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

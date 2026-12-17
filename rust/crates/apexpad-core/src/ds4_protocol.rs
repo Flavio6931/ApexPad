@@ -264,7 +264,8 @@ pub fn build_usb_output_report(feedback: HapticFeedback) -> [u8; USB_OUTPUT_REPO
     buf
 }
 
-/// Construye el reporte de salida Bluetooth (0x11, 78 bytes exactos) con CRC-32 IEEE y tasa de sondeo.
+/// Construye el reporte de salida Bluetooth (0x11, 78 bytes exactos) con CRC-32 IEEE y tasa de sondeo
+/// (`0` produce `out[1] == 0xC0` sin throttle ~1000 Hz; `1..=16` fija intervalo en milisegundos).
 pub fn build_bt_output_report(
     feedback: HapticFeedback,
     bt_poll_rate: u8,
@@ -419,6 +420,27 @@ mod tests {
         let expected = ds4_bt_crc32(BT_CRC_OUTPUT_SEED, &out[..74]);
         let stored = u32::from_le_bytes([out[74], out[75], out[76], out[77]]);
         assert_eq!(stored, expected);
+    }
+
+    #[test]
+    fn build_bt_output_report_zero_poll_rate_produces_0xc0_and_valid_crc() {
+        let fb = HapticFeedback {
+            rumble_right_fast: 50,
+            rumble_left_slow: 180,
+            lightbar: RgbColor::new(0, 229, 255),
+            flash_on: 0,
+            flash_off: 0,
+        };
+        let out = build_bt_output_report(fb, 0);
+        assert_eq!(out.len(), BT_OUTPUT_REPORT_LEN);
+        assert_eq!(out[0], 0x11);
+        assert_eq!(out[1], 0xC0);
+        assert_eq!(out[3], 0x03);
+        assert_eq!((out[6], out[7], out[8], out[9], out[10]), (50, 180, 0, 229, 255));
+
+        let expected_crc = ds4_bt_crc32(BT_CRC_OUTPUT_SEED, &out[..BT_CRC32_OFFSET]);
+        let stored_crc = u32::from_le_bytes([out[74], out[75], out[76], out[77]]);
+        assert_eq!(stored_crc, expected_crc);
     }
 
     #[test]

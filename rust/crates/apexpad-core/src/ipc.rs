@@ -1,8 +1,11 @@
 //! Protocolo IPC ligero (JSON-lines sobre Named Pipe) entre el motor residente y la UI bajo demanda.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::auto_profile::AutoProfileStore;
+use crate::calibration::ControllerCalibration;
 use crate::profile::ProfileConfig;
 use crate::remap::GamepadButton;
 use crate::settings::AppSettings;
@@ -228,6 +231,9 @@ pub struct EngineSnapshot {
     pub monitors: Vec<MonitorInfo>,
     #[serde(default)]
     pub latest_release_info: Option<String>,
+    /// Calibraciones de hardware persistidas por dirección MAC normalizada (`AA:BB:CC:DD:EE:FF`).
+    #[serde(default)]
+    pub calibrations: BTreeMap<String, ControllerCalibration>,
 }
 
 /// Comandos aceptados por el motor residente desde la interfaz `--ui`.
@@ -259,6 +265,12 @@ pub enum IpcRequest {
     },
     SlotDisconnect { slot: usize },
     CalibrateGyro { slot: usize },
+    CalibrateStickCenter { slot: usize },
+    SaveControllerCalibration {
+        mac: String,
+        calibration: ControllerCalibration,
+    },
+    ResetControllerCalibration { mac: String },
     CheckUpdates,
     ClearLogs,
     StopEngine,
@@ -432,11 +444,120 @@ b = 178
                 height: 1080,
             }],
             latest_release_info: Some("v0.2.1".to_string()),
+            calibrations: BTreeMap::new(),
         };
         let encoded = toml::to_string_pretty(&snap).expect("serialize engine snapshot");
         let decoded: EngineSnapshot = toml::from_str(&encoded).expect("deserialize engine snapshot");
         assert_eq!(decoded.output_slots, snap.output_slots);
         assert_eq!(decoded.monitors, snap.monitors);
         assert_eq!(decoded.latest_release_info.as_deref(), Some("v0.2.1"));
+        assert!(decoded.calibrations.is_empty());
+    }
+
+    #[test]
+    fn ipc_calibration_requests_and_snapshot_calibrations_roundtrip() {
+        use crate::calibration::{StickCalibration, TriggerCalibration};
+
+        let mut cal = ControllerCalibration {
+            ls: StickCalibration {
+                enabled: true,
+                center_x: 133.0,
+                center_y: 124.0,
+                min_x: 5,
+                max_x: 250,
+                min_y: 4,
+                max_y: 251,
+                circularity_error_pct: 1.5,
+            },
+            l2: TriggerCalibration {
+                enabled: true,
+                rest_min: 6,
+                full_max: 244,
+            },
+            ..ControllerCalibration::default()
+        };
+        cal.set_button_debounce_override(GamepadButton::Triangle, Some(0));
+        cal.set_button_debounce_override(GamepadButton::Cross, Some(20));
+
+        let reqs = [
+            IpcRequest::CalibrateStickCenter { slot: 0 },
+            IpcRequest::SaveControllerCalibration {
+                mac: "AA:BB:CC:DD:EE:FF".to_string(),
+                calibration: cal.clone(),
+            },
+            IpcRequest::ResetControllerCalibration {
+                mac: "AA:BB:CC:DD:EE:FF".to_string(),
+            },
+        ];
+        for req in reqs {
+            let encoded = toml::to_string(&req).expect("serialize calibration ipc request");
+            let decoded: IpcRequest =
+                toml::from_str(&encoded).expect("deserialize calibration ipc request");
+            match (req, decoded) {
+                (
+                    IpcRequest::CalibrateStickCenter { slot: a },
+                    IpcRequest::CalibrateStickCenter { slot: b },
+                ) => assert_eq!(a, b),
+                (
+                    IpcRequest::SaveControllerCalibration {
+                        mac: m1,
+                        calibration: c1,
+                    },
+                    IpcRequest::SaveControllerCalibration {
+                        mac: m2,
+                        calibration: c2,
+                    },
+                ) => {
+                    assert_eq!(m1, m2);
+                    assert_eq!(c1, c2);
+                }
+                (
+                    IpcRequest::ResetControllerCalibration { mac: m1 },
+                    IpcRequest::ResetControllerCalibration { mac: m2 },
+                ) => assert_eq!(m1, m2),
+                other => panic!("variante inesperada en roundtrip IPC: {other:?}"),
+            }
+        }
+
+        let mut calibrations = BTreeMap::new();
+        calibrations.insert("AA:BB:CC:DD:EE:FF".to_string(), cal.clone());
+        let snap = EngineSnapshot {
+            service_active: true,
+            vigem_connected: true,
+            hidhide_available: true,
+            settings: AppSettings::default(),
+            engine_pid: 42,
+            engine_ram_mb: 3.1,
+            profiles_dir: "profiles".to_string(),
+            log_path: "log.txt".to_string(),
+            controllers: Vec::new(),
+            profiles: Vec::new(),
+            logs: Vec::new(),
+            last_status: "OK".to_string(),
+            auto_profiles: AutoProfileStore::default(),
+            udp_active: false,
+            osc_active: false,
+            active_foreground_app: String::new(),
+            output_slots: Vec::new(),
+            monitors: Vec::new(),
+            latest_release_info: None,
+            calibrations,
+        };
+        let encoded = toml::to_string_pretty(&snap).expect("serialize snapshot with calibrations");
+        let decoded: EngineSnapshot =
+            toml::from_str(&encoded).expect("deserialize snapshot with calibrations");
+        assert_eq!(
+            decoded.calibrations.get("AA:BB:CC:DD:EE:FF"),
+            Some(&cal)
+        );
+
+        // Retrocompatibilidad: un EngineSnapshot sin bloque `[calibrations]` deserializa vacío por #[serde(default)].
+        let stripped = encoded
+            .split("[calibrations")
+            .next()
+            .expect("strip calibrations section");
+        let decoded_legacy: EngineSnapshot =
+            toml::from_str(stripped).expect("deserialize legacy snapshot without calibrations");
+        assert!(decoded_legacy.calibrations.is_empty());
     }
 }

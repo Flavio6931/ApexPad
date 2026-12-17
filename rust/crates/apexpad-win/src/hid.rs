@@ -29,6 +29,8 @@ const DS4_BT_CALIBRATION_FEATURE_ID: u8 = 0x05;
 const DS4_BT_CALIBRATION_FEATURE_LEN: usize = 41;
 const DS4_USB_CALIBRATION_FEATURE_ID: u8 = 0x02;
 const DS4_USB_CALIBRATION_FEATURE_LEN: usize = 37;
+const STACK_OUTPUT_PAD_LEN: usize = 512;
+const STACK_DRAIN_BUF_LEN: usize = 1024;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_DRP_HARDWAREID, CM_Get_DevNode_Registry_PropertyW, CM_Get_Device_ID_Size,
     CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
@@ -86,19 +88,39 @@ pub enum HidReadOutcome {
     Disconnected(u32),
 }
 
-/// Dispositivo HID abierto con handles RAII de lectura overlapped, evento y escritura.
+/// Escritor exclusivo de reportes de salida HID (`Send`, `!Sync`) desacoplable a un hilo dedicado por ranura.
+pub struct HidOutputWriter {
+    info: DiscoveredHidDevice,
+    write_handle: OwnedHandle,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+impl HidOutputWriter {
+    /// Devuelve los metadatos descubiertos del dispositivo HID asociado a este escritor.
+    #[inline]
+    pub fn info(&self) -> &DiscoveredHidDevice {
+        &self.info
+    }
+
+    /// Envía un reporte de salida usando la estrategia óptima (Control Transfer / Interrupt con fallback).
+    pub fn write_output_report(&self, report: &[u8]) -> bool {
+        write_output_report_raw(&self.info, &self.write_handle, report)
+    }
+}
+
+/// Dispositivo HID abierto con handles RAII de lectura overlapped, evento y escritura opcional desacoplable.
 /// Es `Send` pero deliberadamente `!Sync` porque `read_event` y los buffers overlapped son de uso exclusivo.
 pub struct OpenHidDevice {
     pub info: DiscoveredHidDevice,
     pub mac: String,
     read_handle: OwnedHandle,
-    write_handle: OwnedHandle,
+    write_handle: Option<OwnedHandle>,
     read_event: OwnedHandle,
     _not_sync: PhantomData<Cell<()>>,
 }
 
 impl OpenHidDevice {
-    /// Abre un mando HID descubierto, fija 3 buffers de entrada, lee su dirección MAC
+    /// Abre un mando HID descubierto, fija 2 buffers de entrada, lee su dirección MAC
     /// y activa los reportes completos en DS4 Bluetooth (`0x05`/`0x02`) y DualSense Bluetooth (`0x05`).
     /// Descarta cualquier mando virtual de ViGEmBus (por ruta o MAC OUI `C0:13:37:`) cerrando sus handles RAII.
     pub fn open(mut info: DiscoveredHidDevice) -> Option<Self> {
@@ -149,7 +171,7 @@ impl OpenHidDevice {
         let read_event = OwnedHandle::from_raw(ev_raw)?;
 
         unsafe {
-            HidD_SetNumInputBuffers(read_handle.as_raw(), 3);
+            HidD_SetNumInputBuffers(read_handle.as_raw(), 2);
         }
 
         let feature_len = query_feature_report_len(&write_handle).unwrap_or(64);
@@ -185,8 +207,19 @@ impl OpenHidDevice {
             info,
             mac,
             read_handle,
-            write_handle,
+            write_handle: Some(write_handle),
             read_event,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Extrae el handle de escritura a un [`HidOutputWriter`] independiente para un hilo de salida por ranura.
+    /// Devuelve `None` si el escritor ya fue extraído previamente.
+    pub fn take_output_writer(&mut self) -> Option<HidOutputWriter> {
+        let write_handle = self.write_handle.take()?;
+        Some(HidOutputWriter {
+            info: self.info.clone(),
+            write_handle,
             _not_sync: PhantomData,
         })
     }
@@ -298,65 +331,129 @@ impl OpenHidDevice {
         }
     }
 
-    /// Envía un reporte de salida: en DS4 Bluetooth prioriza Control Transfer (`HidD_SetOutputReport`);
-    /// en DualSense, Switch Pro, Joy-Con y USB prioriza Interrupt (`WriteFile`) con fallback seguro.
+    /// Drena hasta `max_drains` reportes en cola con lecturas no bloqueantes (`timeout_ms = 0`)
+    /// para saltar tramas atrasadas tras un pico de CPU; conserva `buffer` intacto si no hay paquete más nuevo.
+    pub fn drain_pending_report(&mut self, buffer: &mut [u8], max_drains: usize) -> Option<usize> {
+        drain_with_reader(buffer, max_drains, |scratch| self.read_report(scratch, 0))
+    }
+
+    /// Envía un reporte de salida si el handle de escritura no ha sido extraído con [`Self::take_output_writer`]:
+    /// en DS4 Bluetooth prioriza Control Transfer (`HidD_SetOutputReport`); en el resto prioriza Interrupt (`WriteFile`).
     pub fn write_output_report(&self, report: &[u8]) -> bool {
-        let prefer_control = self.info.connection == ConnectionType::Bluetooth
-            && matches!(
-                self.info.kind,
-                ControllerKind::DualShock4V1
-                    | ControllerKind::DualShock4V2
-                    | ControllerKind::DualShock4WirelessAdapter
-            );
+        let Some(handle) = self.write_handle.as_ref() else {
+            return false;
+        };
+        write_output_report_raw(&self.info, handle, report)
+    }
+}
 
-        if prefer_control {
-            if self.write_via_control_transfer(report) {
-                return true;
+fn drain_with_reader<F>(
+    buffer: &mut [u8],
+    max_drains: usize,
+    mut read_once: F,
+) -> Option<usize>
+where
+    F: FnMut(&mut [u8]) -> HidReadOutcome,
+{
+    if max_drains == 0 || buffer.is_empty() {
+        return None;
+    }
+
+    let len = buffer.len();
+    let mut stack_buf = [0u8; STACK_DRAIN_BUF_LEN];
+    let mut heap_buf = Vec::new();
+    let scratch: &mut [u8] = if len <= STACK_DRAIN_BUF_LEN {
+        &mut stack_buf[..len]
+    } else {
+        heap_buf.resize(len, 0);
+        &mut heap_buf[..len]
+    };
+
+    let mut latest = None;
+    for _ in 0..max_drains {
+        match read_once(scratch) {
+            HidReadOutcome::Ok(n) if n > 0 && n <= len => {
+                buffer[..n].copy_from_slice(&scratch[..n]);
+                latest = Some(n);
             }
-            return self.write_via_interrupt(report);
+            _ => break,
         }
+    }
+    latest
+}
 
-        if self.write_via_interrupt(report) {
+fn write_output_report_raw(
+    info: &DiscoveredHidDevice,
+    handle: &OwnedHandle,
+    report: &[u8],
+) -> bool {
+    if report.is_empty() {
+        return false;
+    }
+    let prefer_control = info.connection == ConnectionType::Bluetooth
+        && matches!(
+            info.kind,
+            ControllerKind::DualShock4V1
+                | ControllerKind::DualShock4V2
+                | ControllerKind::DualShock4WirelessAdapter
+        );
+
+    if prefer_control {
+        if write_via_control_transfer(handle, report) {
             return true;
         }
-        // Fallback seguro por Control Transfer (`HidD_SetOutputReport`) tanto en BT como en USB.
-        self.write_via_control_transfer(report)
+        return write_via_interrupt(info, handle, report);
     }
 
-    fn write_via_control_transfer(&self, report: &[u8]) -> bool {
-        unsafe {
-            HidD_SetOutputReport(
-                self.write_handle.as_raw(),
-                report.as_ptr().cast(),
-                report.len() as u32,
-            ) != 0
-        }
+    if write_via_interrupt(info, handle, report) {
+        return true;
     }
+    // Fallback seguro por Control Transfer (`HidD_SetOutputReport`) tanto en BT como en USB.
+    write_via_control_transfer(handle, report)
+}
 
-    fn write_via_interrupt(&self, report: &[u8]) -> bool {
-        let mut written = 0u32;
-        if self.info.output_report_len > report.len() {
-            let mut padded = vec![0u8; self.info.output_report_len];
+fn write_via_control_transfer(handle: &OwnedHandle, report: &[u8]) -> bool {
+    let len = report.len().min(u32::MAX as usize) as u32;
+    unsafe { HidD_SetOutputReport(handle.as_raw(), report.as_ptr().cast(), len) != 0 }
+}
+
+fn write_via_interrupt(info: &DiscoveredHidDevice, handle: &OwnedHandle, report: &[u8]) -> bool {
+    let mut written = 0u32;
+    if info.output_report_len > report.len() {
+        if info.output_report_len <= STACK_OUTPUT_PAD_LEN {
+            let mut padded = [0u8; STACK_OUTPUT_PAD_LEN];
             padded[..report.len()].copy_from_slice(report);
             unsafe {
                 WriteFile(
-                    self.write_handle.as_raw(),
+                    handle.as_raw(),
                     padded.as_ptr(),
-                    padded.len() as u32,
+                    info.output_report_len as u32,
                     &mut written,
                     ptr::null_mut(),
                 ) != 0
             }
         } else {
+            let mut padded = vec![0u8; info.output_report_len];
+            padded[..report.len()].copy_from_slice(report);
             unsafe {
                 WriteFile(
-                    self.write_handle.as_raw(),
-                    report.as_ptr(),
-                    report.len() as u32,
+                    handle.as_raw(),
+                    padded.as_ptr(),
+                    padded.len().min(u32::MAX as usize) as u32,
                     &mut written,
                     ptr::null_mut(),
                 ) != 0
             }
+        }
+    } else {
+        unsafe {
+            WriteFile(
+                handle.as_raw(),
+                report.as_ptr(),
+                report.len().min(u32::MAX as usize) as u32,
+                &mut written,
+                ptr::null_mut(),
+            ) != 0
         }
     }
 }
@@ -1000,9 +1097,159 @@ mod tests {
     }
 
     #[test]
-    fn open_hid_device_is_send_for_worker_transfer() {
+    fn open_hid_device_and_output_writer_are_send_for_worker_transfer() {
         fn assert_send<T: Send>() {}
         assert_send::<OpenHidDevice>();
+        assert_send::<HidOutputWriter>();
+    }
+
+    #[test]
+    fn take_output_writer_splits_once_and_gates_device_writes() {
+        let new_event = || {
+            let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            OwnedHandle::from_raw(raw).expect("CreateEventW should succeed")
+        };
+        let info = DiscoveredHidDevice {
+            device_path: r"\\?\hid#vid_054c&pid_09cc#test".to_string(),
+            vid: 0x054C,
+            pid: 0x09CC,
+            kind: ControllerKind::DualShock4V2,
+            connection: ConnectionType::Usb,
+            input_report_len: 64,
+            output_report_len: 32,
+        };
+        let mut dev = OpenHidDevice {
+            info: info.clone(),
+            mac: "AA:BB:CC:DD:EE:FF".to_string(),
+            read_handle: new_event(),
+            write_handle: Some(new_event()),
+            read_event: new_event(),
+            _not_sync: PhantomData,
+        };
+
+        let writer = dev
+            .take_output_writer()
+            .expect("first take_output_writer should succeed");
+        assert_eq!(writer.info().device_path, info.device_path);
+        assert_eq!(writer.info().kind, ControllerKind::DualShock4V2);
+        assert_eq!(writer.info().output_report_len, 32);
+
+        // Segunda extracción debe devolver None y write_output_report en OpenHidDevice debe devolver false sin pánico.
+        assert!(dev.take_output_writer().is_none());
+        assert!(!dev.write_output_report(&[0x05, 0x00]));
+
+        // Drenaje con max_drains = 0 no intenta leer y conserva el buffer original.
+        let mut buf = [0x11u8; 64];
+        assert_eq!(dev.drain_pending_report(&mut buf, 0), None);
+        assert_eq!(buf[0], 0x11);
+
+        // Verificar que las firmas públicas existen para el hilo de salida desacoplado.
+        let _write_fn: fn(&HidOutputWriter, &[u8]) -> bool = HidOutputWriter::write_output_report;
+        let _drain_fn: fn(&mut OpenHidDevice, &mut [u8], usize) -> Option<usize> =
+            OpenHidDevice::drain_pending_report;
+    }
+
+    #[test]
+    fn drain_with_reader_respects_limits_and_preserves_latest_valid_frame() {
+        // max_drains == 0 y buffer vacío nunca invocan al lector.
+        let mut buf = [0xAAu8; 8];
+        let mut calls = 0usize;
+        assert_eq!(
+            drain_with_reader(&mut buf, 0, |_| {
+                calls += 1;
+                HidReadOutcome::Ok(4)
+            }),
+            None
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(buf, [0xAAu8; 8]);
+
+        let mut empty = [];
+        assert_eq!(
+            drain_with_reader(&mut empty, 4, |_| {
+                calls += 1;
+                HidReadOutcome::Ok(0)
+            }),
+            None
+        );
+        assert_eq!(calls, 0);
+
+        // Timeout inmediato conserva intacto el buffer previo.
+        let mut orig = [0x42u8; 8];
+        assert_eq!(
+            drain_with_reader(&mut orig, 4, |scratch| {
+                scratch.fill(0x99);
+                HidReadOutcome::Timeout
+            }),
+            None
+        );
+        assert_eq!(orig, [0x42u8; 8]);
+
+        // 2 paquetes pendientes seguidos de Timeout: conserva el 2.º sin corromperlo en el intento 3.
+        let mut buf2 = [0u8; 8];
+        let mut step = 0usize;
+        let got = drain_with_reader(&mut buf2, 5, |scratch| {
+            step += 1;
+            match step {
+                1 => {
+                    scratch[..4].copy_from_slice(&[1, 2, 3, 4]);
+                    HidReadOutcome::Ok(4)
+                }
+                2 => {
+                    scratch[..6].copy_from_slice(&[9, 8, 7, 6, 5, 4]);
+                    HidReadOutcome::Ok(6)
+                }
+                _ => {
+                    scratch.fill(0xEE);
+                    HidReadOutcome::Timeout
+                }
+            }
+        });
+        assert_eq!(got, Some(6));
+        assert_eq!(step, 3);
+        assert_eq!(&buf2[..6], &[9, 8, 7, 6, 5, 4]);
+
+        // Cola mayor que max_drains se detiene exactamente en max_drains.
+        let mut buf3 = [0u8; 4];
+        let mut count = 0u8;
+        let got3 = drain_with_reader(&mut buf3, 3, |scratch| {
+            count += 1;
+            scratch.fill(count);
+            HidReadOutcome::Ok(4)
+        });
+        assert_eq!(got3, Some(4));
+        assert_eq!(count, 3);
+        assert_eq!(buf3, [3, 3, 3, 3]);
+
+        // Desconexión después de un paquete drenado devuelve el paquete válido sin pisarlo.
+        let mut buf4 = [0u8; 4];
+        let mut disc_step = 0usize;
+        let got4 = drain_with_reader(&mut buf4, 4, |scratch| {
+            disc_step += 1;
+            if disc_step == 1 {
+                scratch.copy_from_slice(&[7, 7, 7, 7]);
+                HidReadOutcome::Ok(4)
+            } else {
+                scratch.fill(0xFF);
+                HidReadOutcome::Disconnected(1167)
+            }
+        });
+        assert_eq!(got4, Some(4));
+        assert_eq!(buf4, [7, 7, 7, 7]);
+
+        // Buffer grande (> 1024 B) usa fallback en heap respetando el límite.
+        let mut big = vec![0u8; STACK_DRAIN_BUF_LEN + 64];
+        let mut big_step = 0usize;
+        let got_big = drain_with_reader(&mut big, 2, |scratch| {
+            big_step += 1;
+            scratch[0] = 0x55;
+            scratch[scratch.len() - 1] = 0x77;
+            HidReadOutcome::Ok(scratch.len())
+        });
+        assert_eq!(got_big, Some(STACK_DRAIN_BUF_LEN + 64));
+        assert_eq!(big_step, 2);
+        assert_eq!(big[0], 0x55);
+        assert_eq!(big[big.len() - 1], 0x77);
     }
 
     #[test]

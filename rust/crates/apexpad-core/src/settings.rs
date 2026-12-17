@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::{OutputTargetKind, RgbColor};
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Serializa `[Option<OutputTargetKind>; 8]` como arreglo de 8 cadenas (`""`, `"Xbox360"`, `"DualShock4"`)
 /// garantizando compatibilidad completa con TOML (que prohíbe `null` en arrays) y JSON.
 mod serde_permanent_slots {
@@ -114,6 +118,14 @@ pub struct AppSettings {
     pub enable_joycon: bool,
     pub verbose_log: bool,
 
+    // Modo offline (bloquea tráfico externo WinHTTP) y modo competitivo de baja latencia (MMCSS Games)
+    /// Bloquea todo tráfico de red externo (WinHTTP) para operar 100 % offline por defecto.
+    #[serde(default = "default_true")]
+    pub offline_mode: bool,
+    /// Activa MMCSS `"Games"` y omite trabajo/IO prescindible durante el bucle de juego.
+    #[serde(default = "default_true")]
+    pub competitive_low_latency: bool,
+
     // Ranuras virtuales permanentes (0..8)
     #[serde(default, with = "serde_permanent_slots")]
     pub permanent_slots: [Option<OutputTargetKind>; 8],
@@ -171,6 +183,8 @@ impl Default for AppSettings {
             enable_switch_pro: true,
             enable_joycon: true,
             verbose_log: false,
+            offline_mode: true,
+            competitive_low_latency: true,
             permanent_slots: [None; 8],
             linked_profiles: BTreeMap::new(),
             custom_slot_colors: BTreeMap::new(),
@@ -260,5 +274,38 @@ udp_port = 26769
         let encoded = toml::to_string_pretty(&full).expect("serialize full settings");
         let decoded: AppSettings = toml::from_str(&encoded).expect("deserialize full settings");
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn offline_and_competitive_low_latency_default_true_on_legacy_toml_and_roundtrip() {
+        let legacy = r#"
+hide_ds4_controller = false
+udp_port = 26760
+verbose_log = false
+"#;
+        let parsed_legacy: AppSettings =
+            toml::from_str(legacy).expect("parse legacy settings without offline/competitive fields");
+        assert!(parsed_legacy.offline_mode);
+        assert!(parsed_legacy.competitive_low_latency);
+
+        let custom = AppSettings {
+            offline_mode: false,
+            competitive_low_latency: false,
+            ..AppSettings::default()
+        };
+        let encoded = toml::to_string_pretty(&custom).expect("serialize custom offline/competitive");
+        let decoded: AppSettings =
+            toml::from_str(&encoded).expect("deserialize custom offline/competitive");
+        assert_eq!(decoded, custom);
+        assert!(!decoded.offline_mode);
+        assert!(!decoded.competitive_low_latency);
+
+        let defaults = AppSettings::default();
+        assert!(defaults.offline_mode);
+        assert!(defaults.competitive_low_latency);
+        let encoded_def = toml::to_string_pretty(&defaults).expect("serialize default settings");
+        let decoded_def: AppSettings =
+            toml::from_str(&encoded_def).expect("deserialize default settings");
+        assert_eq!(decoded_def, defaults);
     }
 }

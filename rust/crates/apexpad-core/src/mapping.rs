@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
+use crate::calibration::{ControllerCalibration, MAX_BUTTON_DEBOUNCE_OVERRIDE_MS};
 use crate::profile::{
     DEFAULT_CUSTOM_BEZIER, DeadZoneType, Ds4TriggerOutputMode, LightbarAlertMode,
     LightbarChargingMode, OutputCurveKind, ProfileConfig, StickAxisConfig, StickOutputMode,
@@ -57,16 +58,33 @@ impl StickRuntimeState {
         cfg: &StickAxisConfig,
         now_ms: u64,
     ) -> (u8, u8) {
-        if !cfg.anti_snapback {
+        let delta = sanitize_range(cfg.anti_snapback_delta, 1.0, 255.0, 135.0);
+        self.apply_anti_snapback_params(
+            x,
+            y,
+            cfg.anti_snapback,
+            cfg.anti_snapback_timeout_ms as u64,
+            delta * delta,
+            now_ms,
+        )
+    }
+
+    /// Variante sin lectura de `StickAxisConfig` usada tanto en la ruta estándar como en la precompilada.
+    fn apply_anti_snapback_params(
+        &mut self,
+        x: u8,
+        y: u8,
+        enabled: bool,
+        timeout_ms: u64,
+        delta_sq: f32,
+        now_ms: u64,
+    ) -> (u8, u8) {
+        if !enabled {
             if !self.snapback_history.is_empty() {
                 self.snapback_history.clear();
             }
             return (x, y);
         }
-
-        let timeout_ms = cfg.anti_snapback_timeout_ms as u64;
-        let delta = sanitize_range(cfg.anti_snapback_delta, 1.0, 255.0, 135.0);
-        let delta_sq = delta * delta;
 
         // Descarta entradas expiradas o con marca futura (p. ej. reinicio de reloj).
         while let Some(front) = self.snapback_history.front() {
@@ -136,7 +154,7 @@ impl StickRuntimeState {
     }
 }
 
-/// Estado de debouncing por botón físico (18 botones digitales de `GamepadButton::ALL`).
+/// Estado por botón para debouncing independiente (18 botones digitales de `GamepadButton::ALL`).
 #[derive(Debug, Default, Clone)]
 struct ButtonDebounceState {
     stable_state: [bool; 18],
@@ -150,22 +168,28 @@ impl ButtonDebounceState {
         self.last_change_ms = [None; 18];
     }
 
-    /// Estabiliza flancos rápidos por debajo de `debounce_ms` por botón independiente.
-    /// Con `debounce_ms == 0` no altera los botones y mantiene sincronizado el estado base.
-    fn apply(&mut self, state: &mut ControllerState, debounce_ms: u16, now_ms: u64) {
-        if debounce_ms == 0 {
-            for btn in GamepadButton::ALL {
-                let idx = btn.index();
-                self.stable_state[idx] = btn.get(state);
-                self.last_change_ms[idx] = None;
-            }
-            return;
-        }
-
-        let window = u64::from(debounce_ms);
+    /// Estabiliza flancos rápidos por botón aplicando `per_button_overrides[idx]` (`Some(0)` fuerza respuesta instantánea)
+    /// o el `debounce_ms` global del perfil cuando el override es `None`.
+    fn apply(
+        &mut self,
+        state: &mut ControllerState,
+        debounce_ms: u16,
+        per_button_overrides: &[Option<u16>; 18],
+        now_ms: u64,
+    ) {
         for btn in GamepadButton::ALL {
             let idx = btn.index();
+            let effective_ms = match per_button_overrides[idx] {
+                Some(ms) => ms.min(MAX_BUTTON_DEBOUNCE_OVERRIDE_MS),
+                None => debounce_ms,
+            };
             let raw_pressed = btn.get(state);
+            if effective_ms == 0 {
+                self.stable_state[idx] = raw_pressed;
+                self.last_change_ms[idx] = None;
+                continue;
+            }
+            let window = u64::from(effective_ms);
             if raw_pressed != self.stable_state[idx] {
                 let within_lockout = self.last_change_ms[idx]
                     .is_some_and(|last| now_ms >= last && now_ms.saturating_sub(last) < window);
@@ -179,19 +203,86 @@ impl ButtonDebounceState {
     }
 }
 
-/// Estado persistente por slot de mando para filtros temporales (`fuzz`, `anti_snapback` y debouncing de botones).
+/// Estado dinámico zero-alloc de Rapid Trigger para un gatillo analógico (`L2` o `R2`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RapidTriggerState {
+    active: bool,
+    peak_high: u8,
+    trough_low: u8,
+}
+
+impl RapidTriggerState {
+    /// Reinicia el estado dinámico de Rapid Trigger a reposo inactivo.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.peak_high = 0;
+        self.trough_low = 0;
+    }
+}
+
+#[inline]
+fn eval_rapid_trigger(
+    raw: u8,
+    deadzone: f32,
+    active_output: u8,
+    press_sens: u8,
+    release_sens: u8,
+    state: &mut RapidTriggerState,
+) -> u8 {
+    let norm = f32::from(raw) / 255.0;
+    if raw == 0 || norm <= deadzone {
+        state.active = false;
+        state.trough_low = raw;
+        state.peak_high = raw;
+        return 0;
+    }
+
+    let press = press_sens.clamp(1, 120);
+    let release = release_sens.clamp(1, 120);
+
+    if state.active {
+        if raw > state.peak_high {
+            state.peak_high = raw;
+        }
+        if state.peak_high.saturating_sub(raw) >= release {
+            state.active = false;
+            state.trough_low = raw;
+            0
+        } else {
+            active_output
+        }
+    } else {
+        if raw < state.trough_low {
+            state.trough_low = raw;
+        }
+        if raw.saturating_sub(state.trough_low) >= press {
+            state.active = true;
+            state.peak_high = raw;
+            active_output
+        } else {
+            0
+        }
+    }
+}
+
+/// Estado persistente por slot de mando para filtros temporales (`fuzz`, `anti_snapback`, Rapid Trigger y debouncing).
 #[derive(Debug, Default, Clone)]
 pub struct AxisRuntimeState {
     ls: StickRuntimeState,
     rs: StickRuntimeState,
+    l2_rt: RapidTriggerState,
+    r2_rt: RapidTriggerState,
     buttons: ButtonDebounceState,
 }
 
 impl AxisRuntimeState {
-    /// Reinicia el estado interno de ambos sticks, el historial anti-snapback y el debouncing de botones.
+    /// Reinicia el estado interno de ambos sticks, Rapid Trigger de L2/R2 y el debouncing de botones.
     pub fn reset(&mut self) {
         self.ls.reset();
         self.rs.reset();
+        self.l2_rt.reset();
+        self.r2_rt.reset();
         self.buttons.reset();
     }
 }
@@ -240,13 +331,13 @@ fn bezier_1d(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
     (uu * u * p0) + (3.0 * uu * t * p1) + (3.0 * u * tt * p2) + (tt * t * p3)
 }
 
-/// Evalúa una curva Bézier cúbica personalizada en `0.0..=1.0` resolviendo `B_x(t) = v` por bisección determinista (anti-`NaN`).
-pub fn eval_custom_bezier(v: f32, spec: &str) -> f32 {
+/// Evalúa una curva Bézier cúbica ya parseada en `0.0..=1.0` por bisección determinista (anti-`NaN`).
+fn eval_bezier_points(v: f32, pts: [(f32, f32); 4]) -> f32 {
     if !v.is_finite() {
         return 0.0;
     }
     let x = v.clamp(0.0, 1.0);
-    let [p0, p1, p2, p3] = parse_bezier_points(spec);
+    let [p0, p1, p2, p3] = pts;
 
     if x <= p0.0 {
         return p0.1.clamp(0.0, 1.0);
@@ -277,6 +368,64 @@ pub fn eval_custom_bezier(v: f32, spec: &str) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Evalúa una curva Bézier cúbica personalizada en `0.0..=1.0` resolviendo `B_x(t) = v` por bisección determinista (anti-`NaN`).
+pub fn eval_custom_bezier(v: f32, spec: &str) -> f32 {
+    eval_bezier_points(v, parse_bezier_points(spec))
+}
+
+/// Número de muestras de las tablas LUT precalculadas de curva (`0/256 ..= 256/256`).
+const CURVE_LUT_LEN: usize = 257;
+
+/// Precalcula una LUT de 257 puntos uniformes en `[0.0, 1.0]` evaluando `CustomBezier` una sola vez al compilar.
+fn build_curve_lut(curve: OutputCurveKind, custom_bezier: &str) -> [f32; CURVE_LUT_LEN] {
+    let mut lut = [0.0f32; CURVE_LUT_LEN];
+    if curve == OutputCurveKind::CustomBezier {
+        let pts = parse_bezier_points(custom_bezier);
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let x = (i as f32) / 256.0;
+            *slot = eval_bezier_points(x, pts);
+        }
+    } else {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let x = (i as f32) / 256.0;
+            *slot = eval_output_curve(x, curve);
+        }
+    }
+    lut
+}
+
+/// Indica si `rescaled` cae en el único intervalo extremo de una Bézier con tangente casi vertical.
+#[inline]
+fn is_in_steep_bezier_edge(
+    rescaled: f32,
+    pts: [(f32, f32); 4],
+    steep_start: bool,
+    steep_end: bool,
+) -> bool {
+    (steep_start && rescaled > pts[0].0 && rescaled < pts[0].0 + (1.0 / 256.0))
+        || (steep_end && rescaled < pts[3].0 && rescaled > pts[3].0 - (1.0 / 256.0))
+}
+
+/// Evalúa en O(1) una LUT de 257 puntos en `[0.0, 1.0]` mediante interpolación lineal acotada.
+#[inline]
+fn eval_curve_lut(lut: &[f32; CURVE_LUT_LEN], v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    if v <= 0.0 {
+        return lut[0];
+    }
+    if v >= 1.0 {
+        return lut[256];
+    }
+    let scaled = v * 256.0;
+    let idx = (scaled as usize).min(255);
+    let frac = scaled - (idx as f32);
+    let y0 = lut[idx];
+    let y1 = lut[idx + 1];
+    (y0 + (y1 - y0) * frac).clamp(0.0, 1.0)
 }
 
 /// Evalúa una curva de respuesta monótona en `0.0..=1.0`, devolviendo `0.0` en `0.0` (o no finito) y `1.0` en `1.0`.
@@ -592,7 +741,546 @@ fn resolve_effective_triggers(profile: &ProfileConfig) -> (TriggerAxisConfig, Tr
     (l2, r2)
 }
 
-/// Aplica el perfil activo al estado crudo del mando utilizando estado temporal por slot para `fuzz` y `anti_snapback`.
+/// Configuración precompilada de un stick analógico (`LS` o `RS`) con LUT de 257 puntos
+/// y parámetros geométricos/trigonométricos saneados para evaluación zero-alloc.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledStickAxis {
+    pub output_mode: StickOutputMode,
+    pub deadzone_type: DeadZoneType,
+    pub deadzone: f32,
+    pub max_zone: f32,
+    pub inv_zone_span: f32,
+    pub anti_deadzone: f32,
+    pub max_output: f32,
+    pub max_output_force: bool,
+    pub vertical_scale: f32,
+    pub has_vertical_scale: bool,
+    pub sensitivity: f32,
+    pub has_sensitivity: bool,
+    pub square_stick: bool,
+    pub square_stick_roundness: f32,
+    pub has_rotation: bool,
+    pub rot_sin: f32,
+    pub rot_cos: f32,
+    pub fuzz: u8,
+    pub anti_snapback: bool,
+    pub anti_snapback_delta_sq: f32,
+    pub anti_snapback_timeout_ms: u64,
+    pub invert_x: bool,
+    pub invert_y: bool,
+    /// LUT de 257 puntos uniformes en `[0.0, 1.0]` para la curva de respuesta del stick.
+    pub curve_lut: [f32; 257],
+    output_curve: OutputCurveKind,
+    bezier_pts: [(f32, f32); 4],
+    tiny_curve_threshold: f32,
+    steep_bezier_start: bool,
+    steep_bezier_end: bool,
+}
+
+impl CompiledStickAxis {
+    /// Precompila una configuración de stick resolviendo constantes y generando la LUT de curva.
+    pub fn from_config(cfg: &StickAxisConfig) -> Self {
+        let deadzone = sanitize_range(cfg.deadzone, 0.0, 0.95, 0.0);
+        let max_zone = sanitize_range(cfg.max_zone, 0.05, 1.0, 1.0).max(deadzone + 1e-4);
+        let inv_zone_span = 1.0 / (max_zone - deadzone);
+        let anti_deadzone = sanitize_range(cfg.anti_deadzone, 0.0, 0.95, 0.0);
+        let max_output = sanitize_range(cfg.max_output, 0.0, 1.0, 1.0);
+        let sensitivity = sanitize_range(cfg.sensitivity, 0.1, 5.0, 1.0);
+        let vertical_scale = sanitize_range(cfg.vertical_scale, 0.0, 4.0, 1.0);
+        let square_stick_roundness = sanitize_range(cfg.square_stick_roundness, 0.0, 1000.0, 5.0);
+        let has_rotation = cfg.rotation_deg != 0;
+        let (rot_sin, rot_cos) = if has_rotation {
+            (cfg.rotation_deg.clamp(-180, 180) as f32)
+                .to_radians()
+                .sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
+        let delta = sanitize_range(cfg.anti_snapback_delta, 1.0, 255.0, 135.0);
+        let bezier_pts = if cfg.output_curve == OutputCurveKind::CustomBezier {
+            parse_bezier_points(&cfg.custom_bezier)
+        } else {
+            [(0.0, 0.0), (0.25, 0.25), (0.75, 0.75), (1.0, 1.0)]
+        };
+        let steep_bezier_start = cfg.output_curve == OutputCurveKind::CustomBezier
+            && (bezier_pts[1].0 - bezier_pts[0].0).abs() < 0.02;
+        let steep_bezier_end = cfg.output_curve == OutputCurveKind::CustomBezier
+            && (bezier_pts[3].0 - bezier_pts[2].0).abs() < 0.02;
+        let tiny_curve_threshold = if anti_deadzone > 0.0 {
+            let min_y_scale = if vertical_scale > 1e-6 {
+                vertical_scale.min(1.0)
+            } else {
+                1.0
+            };
+            let min_scale = (sensitivity.min(1.0) * min_y_scale).max(1e-3);
+            (1e-4 / min_scale).min(0.05)
+        } else {
+            0.0
+        };
+
+        Self {
+            output_mode: cfg.output_mode,
+            deadzone_type: cfg.deadzone_type,
+            deadzone,
+            max_zone,
+            inv_zone_span,
+            anti_deadzone,
+            max_output,
+            max_output_force: cfg.max_output_force,
+            vertical_scale,
+            has_vertical_scale: (vertical_scale - 1.0).abs() > 1e-6,
+            sensitivity,
+            has_sensitivity: (sensitivity - 1.0).abs() > 1e-6,
+            square_stick: cfg.square_stick,
+            square_stick_roundness,
+            has_rotation,
+            rot_sin,
+            rot_cos,
+            fuzz: cfg.fuzz,
+            anti_snapback: cfg.anti_snapback,
+            anti_snapback_delta_sq: delta * delta,
+            anti_snapback_timeout_ms: cfg.anti_snapback_timeout_ms as u64,
+            invert_x: cfg.invert_x,
+            invert_y: cfg.invert_y,
+            curve_lut: build_curve_lut(cfg.output_curve, &cfg.custom_bezier),
+            output_curve: cfg.output_curve,
+            bezier_pts,
+            tiny_curve_threshold,
+            steep_bezier_start,
+            steep_bezier_end,
+        }
+    }
+
+    /// Evalúa la curva en O(1) mediante la LUT de 257 puntos, refinando únicamente en la franja
+    /// sub-umbral del escalón `anti_deadzone` o en extremos singulares de tangente vertical en Bézier.
+    #[inline]
+    fn eval_curve(&self, rescaled: f32) -> f32 {
+        if is_in_steep_bezier_edge(
+            rescaled,
+            self.bezier_pts,
+            self.steep_bezier_start,
+            self.steep_bezier_end,
+        ) {
+            return eval_bezier_points(rescaled, self.bezier_pts);
+        }
+        let y = eval_curve_lut(&self.curve_lut, rescaled);
+        if y < self.tiny_curve_threshold {
+            if self.output_curve == OutputCurveKind::CustomBezier {
+                eval_bezier_points(rescaled, self.bezier_pts)
+            } else {
+                eval_output_curve(rescaled, self.output_curve)
+            }
+        } else {
+            y
+        }
+    }
+
+    #[inline]
+    fn apply_axial_1d(&self, v: f32) -> f32 {
+        let av = v.abs();
+        if !av.is_finite() || av <= self.deadzone || av < 1e-6 {
+            return 0.0;
+        }
+        let rescaled =
+            ((av.min(self.max_zone) - self.deadzone) * self.inv_zone_span).clamp(0.0, 1.0);
+        self.eval_curve(rescaled).copysign(v)
+    }
+
+    /// Evalúa el pipeline completo del stick en ruta caliente usando la LUT precalculada sin asignaciones.
+    #[inline]
+    pub fn apply(&self, raw_x: u8, raw_y: u8) -> (u8, u8) {
+        if self.output_mode == StickOutputMode::None {
+            return (128, 128);
+        }
+
+        let mut nx = normalize_axis(raw_x);
+        let mut ny = normalize_axis(raw_y);
+
+        if self.invert_x {
+            nx = -nx;
+        }
+        if self.invert_y {
+            ny = -ny;
+        }
+
+        if self.has_rotation {
+            let rx = nx * self.rot_cos - ny * self.rot_sin;
+            let ry = nx * self.rot_sin + ny * self.rot_cos;
+            nx = rx;
+            ny = ry;
+        }
+
+        let (mut ox, mut oy) = match self.deadzone_type {
+            DeadZoneType::Radial => {
+                let mag = (nx * nx + ny * ny).sqrt();
+                if !mag.is_finite() || mag <= self.deadzone || mag < 1e-6 {
+                    return (128, 128);
+                }
+                let inv_mag = 1.0 / mag;
+                let unit_x = nx * inv_mag;
+                let unit_y = ny * inv_mag;
+                let rescaled =
+                    ((mag.min(self.max_zone) - self.deadzone) * self.inv_zone_span).clamp(0.0, 1.0);
+                let curved = self.eval_curve(rescaled);
+                (unit_x * curved, unit_y * curved)
+            }
+            DeadZoneType::Axial => {
+                let ax = self.apply_axial_1d(nx);
+                let ay = self.apply_axial_1d(ny);
+                if ax == 0.0 && ay == 0.0 {
+                    return (128, 128);
+                }
+                (ax, ay)
+            }
+        };
+
+        if self.has_sensitivity {
+            match self.deadzone_type {
+                DeadZoneType::Radial => {
+                    let mag = (ox * ox + oy * oy).sqrt();
+                    if mag > 1e-6 {
+                        let scaled_mag = (mag * self.sensitivity).min(1.0);
+                        let k = scaled_mag / mag;
+                        ox *= k;
+                        oy *= k;
+                    }
+                }
+                DeadZoneType::Axial => {
+                    ox = (ox * self.sensitivity).clamp(-1.0, 1.0);
+                    oy = (oy * self.sensitivity).clamp(-1.0, 1.0);
+                }
+            }
+        }
+
+        if self.has_vertical_scale {
+            oy = (oy * self.vertical_scale).clamp(-1.0, 1.0);
+        }
+
+        if self.square_stick {
+            let max_abs = ox.abs().max(oy.abs());
+            if max_abs > 1e-6 {
+                let length = (ox * ox + oy * oy).sqrt();
+                let temp_val = (length / max_abs).max(1.0);
+                let sq_x = ox * temp_val;
+                let sq_y = oy * temp_val;
+                let factor = length.min(1.0).powf(self.square_stick_roundness);
+                ox = (ox + (sq_x - ox) * factor).clamp(-1.0, 1.0);
+                oy = (oy + (sq_y - oy) * factor).clamp(-1.0, 1.0);
+            }
+        }
+
+        if self.anti_deadzone > 0.0 {
+            match self.deadzone_type {
+                DeadZoneType::Radial => {
+                    let mag = (ox * ox + oy * oy).sqrt();
+                    if mag > 1e-6 && mag < 1.0 {
+                        let new_mag = (self.anti_deadzone + mag * (1.0 - self.anti_deadzone)).min(1.0);
+                        let scale = new_mag / mag;
+                        ox = (ox * scale).clamp(-1.0, 1.0);
+                        oy = (oy * scale).clamp(-1.0, 1.0);
+                    }
+                }
+                DeadZoneType::Axial => {
+                    if ox.abs() > 1e-6 {
+                        ox = (self.anti_deadzone + ox.abs() * (1.0 - self.anti_deadzone))
+                            .min(1.0)
+                            .copysign(ox);
+                    }
+                    if oy.abs() > 1e-6 {
+                        oy = (self.anti_deadzone + oy.abs() * (1.0 - self.anti_deadzone))
+                            .min(1.0)
+                            .copysign(oy);
+                    }
+                }
+            }
+        }
+
+        if self.max_output < 1.0 || self.max_output_force {
+            if self.deadzone_type == DeadZoneType::Radial || self.max_output_force {
+                let mag = (ox * ox + oy * oy).sqrt();
+                if mag > self.max_output && mag > 1e-6 {
+                    let scale = self.max_output / mag;
+                    ox *= scale;
+                    oy *= scale;
+                }
+            } else {
+                ox = ox.clamp(-self.max_output, self.max_output);
+                oy = oy.clamp(-self.max_output, self.max_output);
+            }
+        }
+
+        (
+            denormalize_axis(ox.clamp(-1.0, 1.0)),
+            denormalize_axis(oy.clamp(-1.0, 1.0)),
+        )
+    }
+}
+
+/// Configuración precompilada de un gatillo analógico (`L2` o `R2`) con LUT de 257 puntos
+/// y soporte zero-alloc de Rapid Trigger en la ruta caliente.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledTriggerAxis {
+    pub deadzone: f32,
+    pub max_zone: f32,
+    pub inv_zone_span: f32,
+    pub anti_deadzone: f32,
+    pub max_output: f32,
+    pub hair_trigger_output: u8,
+    pub sensitivity: f32,
+    pub hair_trigger: bool,
+    pub rapid_trigger: bool,
+    pub rapid_trigger_press_sens: u8,
+    pub rapid_trigger_release_sens: u8,
+    /// LUT de 257 puntos uniformes en `[0.0, 1.0]` para la curva de respuesta del gatillo.
+    pub curve_lut: [f32; 257],
+    bezier_pts: [(f32, f32); 4],
+    steep_bezier_start: bool,
+    steep_bezier_end: bool,
+}
+
+impl CompiledTriggerAxis {
+    /// Precompila una configuración de gatillo saneando límites y generando la LUT de curva.
+    pub fn from_config(cfg: &TriggerAxisConfig) -> Self {
+        let deadzone = sanitize_range(cfg.deadzone, 0.0, 0.95, 0.0);
+        let max_zone = sanitize_range(cfg.max_zone, 0.05, 1.0, 1.0).max(deadzone + 1e-4);
+        let inv_zone_span = 1.0 / (max_zone - deadzone);
+        let anti_deadzone = sanitize_range(cfg.anti_deadzone, 0.0, 0.95, 0.0);
+        let max_output = sanitize_range(cfg.max_output, 0.0, 1.0, 1.0);
+        let hair_trigger_output = (max_output * 255.0).round().clamp(0.0, 255.0) as u8;
+        let sensitivity = sanitize_range(cfg.sensitivity, 0.1, 5.0, 1.0);
+        let rapid_trigger_press_sens = cfg.rapid_trigger_press_sensitivity.clamp(1, 120);
+        let rapid_trigger_release_sens = cfg.rapid_trigger_release_sensitivity.clamp(1, 120);
+        let bezier_pts = if cfg.output_curve == OutputCurveKind::CustomBezier {
+            parse_bezier_points(&cfg.custom_bezier)
+        } else {
+            [(0.0, 0.0), (0.25, 0.25), (0.75, 0.75), (1.0, 1.0)]
+        };
+        let steep_bezier_start = cfg.output_curve == OutputCurveKind::CustomBezier
+            && (bezier_pts[1].0 - bezier_pts[0].0).abs() < 0.02;
+        let steep_bezier_end = cfg.output_curve == OutputCurveKind::CustomBezier
+            && (bezier_pts[3].0 - bezier_pts[2].0).abs() < 0.02;
+
+        Self {
+            deadzone,
+            max_zone,
+            inv_zone_span,
+            anti_deadzone,
+            max_output,
+            hair_trigger_output,
+            sensitivity,
+            hair_trigger: cfg.hair_trigger,
+            rapid_trigger: cfg.rapid_trigger,
+            rapid_trigger_press_sens,
+            rapid_trigger_release_sens,
+            curve_lut: build_curve_lut(cfg.output_curve, &cfg.custom_bezier),
+            bezier_pts,
+            steep_bezier_start,
+            steep_bezier_end,
+        }
+    }
+
+    /// Evalúa el gatillo con soporte zero-alloc de Rapid Trigger; cuando `rapid_trigger == false` delega a `apply`.
+    #[inline]
+    pub fn apply_with_rapid_trigger(&self, raw: u8, state: &mut RapidTriggerState) -> u8 {
+        if self.rapid_trigger {
+            eval_rapid_trigger(
+                raw,
+                self.deadzone,
+                self.hair_trigger_output,
+                self.rapid_trigger_press_sens,
+                self.rapid_trigger_release_sens,
+                state,
+            )
+        } else {
+            state.reset();
+            self.apply(raw)
+        }
+    }
+
+    /// Evalúa el pipeline completo del gatillo en ruta caliente usando la LUT precalculada sin asignaciones.
+    #[inline]
+    pub fn apply(&self, raw: u8) -> u8 {
+        let norm = (raw as f32) / 255.0;
+        if raw == 0 || norm <= self.deadzone {
+            return 0;
+        }
+        if self.hair_trigger {
+            return self.hair_trigger_output;
+        }
+
+        let rescaled =
+            ((norm.min(self.max_zone) - self.deadzone) * self.inv_zone_span).clamp(0.0, 1.0);
+        let curved = if is_in_steep_bezier_edge(
+            rescaled,
+            self.bezier_pts,
+            self.steep_bezier_start,
+            self.steep_bezier_end,
+        ) {
+            eval_bezier_points(rescaled, self.bezier_pts)
+        } else {
+            eval_curve_lut(&self.curve_lut, rescaled)
+        };
+        let scaled = (curved * self.sensitivity).clamp(0.0, 1.0);
+        let with_adz = if self.anti_deadzone > 0.0 && scaled > 0.0 {
+            (self.anti_deadzone + scaled * (1.0 - self.anti_deadzone)).min(1.0)
+        } else {
+            scaled
+        };
+        let final_norm = with_adz.min(self.max_output).clamp(0.0, 1.0);
+        (final_norm * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+}
+
+/// Perfil precompilado con ejes LS/RS y gatillos L2/R2 resueltos junto a sus tablas LUT de 257 puntos,
+/// listo para mapear estados en ruta caliente sin `String` ni `clone()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledProfile {
+    pub ls: CompiledStickAxis,
+    pub rs: CompiledStickAxis,
+    pub l2: CompiledTriggerAxis,
+    pub r2: CompiledTriggerAxis,
+}
+
+/// Precompila un `ProfileConfig` fusionando campos legados y generando las LUT de curva para LS, RS, L2 y R2.
+pub fn compile_profile(profile: &ProfileConfig) -> CompiledProfile {
+    let ls_cfg = resolve_effective_stick(
+        &profile.ls_axis,
+        profile.left_stick_deadzone,
+        profile.left_stick_anti_deadzone,
+    );
+    let rs_cfg = resolve_effective_stick(
+        &profile.rs_axis,
+        profile.right_stick_deadzone,
+        profile.right_stick_anti_deadzone,
+    );
+    let (l2_cfg, r2_cfg) = resolve_effective_triggers(profile);
+
+    CompiledProfile {
+        ls: CompiledStickAxis::from_config(&ls_cfg),
+        rs: CompiledStickAxis::from_config(&rs_cfg),
+        l2: CompiledTriggerAxis::from_config(&l2_cfg),
+        r2: CompiledTriggerAxis::from_config(&r2_cfg),
+    }
+}
+
+/// Aplica la calibración física de sticks (`LS`/`RS`) y gatillos (`L2`/`R2`) en ruta caliente sin asignaciones,
+/// antes de cualquier deadzone, curva o filtro de perfil.
+#[inline]
+pub fn apply_hardware_calibration(
+    raw: &ControllerState,
+    cal: &ControllerCalibration,
+) -> ControllerState {
+    let mut out = *raw;
+    let (lx, ly) = cal.ls.apply(raw.lx, raw.ly);
+    let (rx, ry) = cal.rs.apply(raw.rx, raw.ry);
+    out.lx = lx;
+    out.ly = ly;
+    out.rx = rx;
+    out.ry = ry;
+    out.l2 = cal.l2.apply(raw.l2);
+    out.r2 = cal.r2.apply(raw.r2);
+    out
+}
+
+/// Aplica calibración física opcional, overrides de debounce por botón, Rapid Trigger y el perfil precompilado
+/// en ruta caliente sin asignaciones ni clonaciones.
+pub fn map_controller_state_calibrated(
+    raw: &ControllerState,
+    cal: Option<&ControllerCalibration>,
+    button_debounce_overrides: &[Option<u16>; 18],
+    compiled: &CompiledProfile,
+    profile: &ProfileConfig,
+    runtime: &mut AxisRuntimeState,
+    now_ms: u64,
+) -> ControllerState {
+    let src = match cal {
+        Some(c) => apply_hardware_calibration(raw, c),
+        None => *raw,
+    };
+    let mut out = src;
+
+    let (ls_sb_x, ls_sb_y) = runtime.ls.apply_anti_snapback_params(
+        src.lx,
+        src.ly,
+        compiled.ls.anti_snapback,
+        compiled.ls.anti_snapback_timeout_ms,
+        compiled.ls.anti_snapback_delta_sq,
+        now_ms,
+    );
+    let (ls_fz_x, ls_fz_y) = runtime.ls.apply_fuzz(ls_sb_x, ls_sb_y, compiled.ls.fuzz);
+    let (lx, ly) = compiled.ls.apply(ls_fz_x, ls_fz_y);
+
+    let (rs_sb_x, rs_sb_y) = runtime.rs.apply_anti_snapback_params(
+        src.rx,
+        src.ry,
+        compiled.rs.anti_snapback,
+        compiled.rs.anti_snapback_timeout_ms,
+        compiled.rs.anti_snapback_delta_sq,
+        now_ms,
+    );
+    let (rs_fz_x, rs_fz_y) = runtime.rs.apply_fuzz(rs_sb_x, rs_sb_y, compiled.rs.fuzz);
+    let (rx, ry) = compiled.rs.apply(rs_fz_x, rs_fz_y);
+
+    out.lx = lx;
+    out.ly = ly;
+    out.rx = rx;
+    out.ry = ry;
+    out.l2 = compiled
+        .l2
+        .apply_with_rapid_trigger(src.l2, &mut runtime.l2_rt);
+    out.r2 = compiled
+        .r2
+        .apply_with_rapid_trigger(src.r2, &mut runtime.r2_rt);
+    out.l2_btn = out.l2 > 0;
+    out.r2_btn = out.r2 > 0;
+    runtime.buttons.apply(
+        &mut out,
+        profile.button_debounce_ms,
+        button_debounce_overrides,
+        now_ms,
+    );
+    let mut mapped = apply_button_remaps(&out, &profile.button_remaps);
+    apply_ds4_trigger_mode(&mut mapped, profile.ds4_trigger_output_mode);
+    mapped
+}
+
+/// Aplica el perfil precompilado al estado crudo del mando en ruta caliente sin asignaciones ni clonaciones,
+/// usando estado temporal por slot para `fuzz`, `anti_snapback`, Rapid Trigger y debouncing de botones.
+pub fn map_controller_state_compiled(
+    raw: &ControllerState,
+    compiled: &CompiledProfile,
+    profile: &ProfileConfig,
+    runtime: &mut AxisRuntimeState,
+    now_ms: u64,
+) -> ControllerState {
+    map_controller_state_calibrated(raw, None, &[None; 18], compiled, profile, runtime, now_ms)
+}
+
+#[inline]
+fn apply_trigger_axis_with_runtime(
+    raw: u8,
+    cfg: &TriggerAxisConfig,
+    state: &mut RapidTriggerState,
+) -> u8 {
+    if cfg.rapid_trigger {
+        let dz = sanitize_range(cfg.deadzone, 0.0, 0.95, 0.0);
+        let max_out = sanitize_range(cfg.max_output, 0.0, 1.0, 1.0);
+        let active_output = (max_out * 255.0).round().clamp(0.0, 255.0) as u8;
+        eval_rapid_trigger(
+            raw,
+            dz,
+            active_output,
+            cfg.rapid_trigger_press_sensitivity,
+            cfg.rapid_trigger_release_sensitivity,
+            state,
+        )
+    } else {
+        state.reset();
+        apply_trigger_axis(raw, cfg)
+    }
+}
+
+/// Aplica el perfil activo al estado crudo del mando utilizando estado temporal por slot para `fuzz`, `anti_snapback`, Rapid Trigger y debounce.
 pub fn map_controller_state_with_runtime(
     raw: &ControllerState,
     profile: &ProfileConfig,
@@ -628,13 +1316,13 @@ pub fn map_controller_state_with_runtime(
     out.ly = ly;
     out.rx = rx;
     out.ry = ry;
-    out.l2 = apply_trigger_axis(raw.l2, &l2_cfg);
-    out.r2 = apply_trigger_axis(raw.r2, &r2_cfg);
+    out.l2 = apply_trigger_axis_with_runtime(raw.l2, &l2_cfg, &mut runtime.l2_rt);
+    out.r2 = apply_trigger_axis_with_runtime(raw.r2, &r2_cfg, &mut runtime.r2_rt);
     out.l2_btn = out.l2 > 0;
     out.r2_btn = out.r2 > 0;
     runtime
         .buttons
-        .apply(&mut out, profile.button_debounce_ms, now_ms);
+        .apply(&mut out, profile.button_debounce_ms, &[None; 18], now_ms);
     let mut mapped = apply_button_remaps(&out, &profile.button_remaps);
     apply_ds4_trigger_mode(&mut mapped, profile.ds4_trigger_output_mode);
     mapped
@@ -1534,5 +2222,613 @@ mod tests {
             (button_only.l2, button_only.l2_btn, button_only.r2, button_only.r2_btn),
             (255, true, 0, false)
         );
+    }
+
+    #[test]
+    fn compiled_profile_matches_runtime_within_1_lsb_across_curves_and_triggers() {
+        let curve_cases: &[(OutputCurveKind, &str)] = &[
+            (OutputCurveKind::Linear, DEFAULT_CUSTOM_BEZIER),
+            (OutputCurveKind::Quadratic, DEFAULT_CUSTOM_BEZIER),
+            (OutputCurveKind::Cubic, DEFAULT_CUSTOM_BEZIER),
+            (OutputCurveKind::EaseoutQuad, DEFAULT_CUSTOM_BEZIER),
+            (OutputCurveKind::EaseoutCubic, DEFAULT_CUSTOM_BEZIER),
+            (OutputCurveKind::EnhancedPrecision, DEFAULT_CUSTOM_BEZIER),
+            (
+                OutputCurveKind::CustomBezier,
+                "0.0,0.0, 0.2,0.8, 0.8,0.2, 1.0,1.0",
+            ),
+            (
+                OutputCurveKind::CustomBezier,
+                "0.0,0.0, 0.4,0.1, 0.6,0.9, 1.0,1.0",
+            ),
+            (
+                OutputCurveKind::CustomBezier,
+                "0.0,0.0, 0.1,0.75, 0.45,1.0, 1.0,1.0",
+            ),
+            (
+                OutputCurveKind::CustomBezier,
+                "0.0,0.0, 0.0,0.8, 0.4,1.0, 1.0,1.0",
+            ),
+            (
+                OutputCurveKind::CustomBezier,
+                "0.0,0.0, 0.6,0.0, 1.0,0.2, 1.0,1.0",
+            ),
+        ];
+
+        for &(curve, bezier_spec) in curve_cases {
+            for &hair_trigger in &[false, true] {
+                let mut profile = ProfileConfig::default_x360();
+                profile.ls_axis = StickAxisConfig {
+                    deadzone_type: DeadZoneType::Radial,
+                    deadzone: 0.07,
+                    max_zone: 0.94,
+                    anti_deadzone: 0.08,
+                    max_output: 0.96,
+                    sensitivity: 1.15,
+                    vertical_scale: 0.85,
+                    output_curve: curve,
+                    custom_bezier: bezier_spec.to_string(),
+                    ..StickAxisConfig::default()
+                };
+                profile.rs_axis = StickAxisConfig {
+                    deadzone_type: DeadZoneType::Axial,
+                    deadzone: 0.05,
+                    max_zone: 0.92,
+                    anti_deadzone: 0.06,
+                    max_output: 0.95,
+                    sensitivity: 1.25,
+                    output_curve: curve,
+                    custom_bezier: bezier_spec.to_string(),
+                    ..StickAxisConfig::default()
+                };
+                profile.l2_axis = TriggerAxisConfig {
+                    deadzone: 0.04,
+                    max_zone: 0.90,
+                    anti_deadzone: 0.05,
+                    max_output: 0.95,
+                    sensitivity: 1.1,
+                    output_curve: curve,
+                    hair_trigger,
+                    custom_bezier: bezier_spec.to_string(),
+                    ..TriggerAxisConfig::default()
+                };
+                profile.r2_axis = TriggerAxisConfig {
+                    deadzone: 0.08,
+                    max_zone: 1.0,
+                    anti_deadzone: 0.0,
+                    max_output: 1.0,
+                    sensitivity: 1.0,
+                    output_curve: curve,
+                    hair_trigger: !hair_trigger,
+                    custom_bezier: bezier_spec.to_string(),
+                    ..TriggerAxisConfig::default()
+                };
+                profile.sync_from_axes();
+
+                let compiled = compile_profile(&profile);
+                let mut rt_ref = AxisRuntimeState::default();
+                let mut rt_cmp = AxisRuntimeState::default();
+
+                for v in 0u8..=255u8 {
+                    let sweeps = [
+                        (v, 128u8, v, 128u8),
+                        (128u8, v, 128u8, v),
+                        (v, v, v, 255 - v),
+                        (v, 200u8, 60u8, v),
+                    ];
+                    for (lx, ly, rx, ry) in sweeps {
+                        let raw = ControllerState {
+                            lx,
+                            ly,
+                            rx,
+                            ry,
+                            l2: v,
+                            r2: 255 - v,
+                            ..ControllerState::default()
+                        };
+                        let expected =
+                            map_controller_state_with_runtime(&raw, &profile, &mut rt_ref, 0);
+                        let actual = map_controller_state_compiled(
+                            &raw,
+                            &compiled,
+                            &profile,
+                            &mut rt_cmp,
+                            0,
+                        );
+                        assert!(
+                            (actual.lx as i16 - expected.lx as i16).abs() <= 1,
+                            "LS.x divergencia > 1 LSB en curve={curve:?} v={v}: actual={} expected={}",
+                            actual.lx,
+                            expected.lx
+                        );
+                        assert!(
+                            (actual.ly as i16 - expected.ly as i16).abs() <= 1,
+                            "LS.y divergencia > 1 LSB en curve={curve:?} v={v}: actual={} expected={}",
+                            actual.ly,
+                            expected.ly
+                        );
+                        assert!(
+                            (actual.rx as i16 - expected.rx as i16).abs() <= 1,
+                            "RS.x divergencia > 1 LSB en curve={curve:?} v={v}: actual={} expected={}",
+                            actual.rx,
+                            expected.rx
+                        );
+                        assert!(
+                            (actual.ry as i16 - expected.ry as i16).abs() <= 1,
+                            "RS.y divergencia > 1 LSB en curve={curve:?} v={v}: actual={} expected={}",
+                            actual.ry,
+                            expected.ry
+                        );
+                        assert!(
+                            (actual.l2 as i16 - expected.l2 as i16).abs() <= 1,
+                            "L2 divergencia > 1 LSB en curve={curve:?} hair={hair_trigger} v={v}: actual={} expected={}",
+                            actual.l2,
+                            expected.l2
+                        );
+                        assert!(
+                            (actual.r2 as i16 - expected.r2 as i16).abs() <= 1,
+                            "R2 divergencia > 1 LSB en curve={curve:?} hair={} v={v}: actual={} expected={}",
+                            !hair_trigger,
+                            actual.r2,
+                            expected.r2
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_profile_matches_runtime_for_square_stick_rotation_radial_axial_and_stateful_filters() {
+        use crate::remap::{ButtonRemapEntry, GamepadButton};
+
+        for &dz_type in &[DeadZoneType::Radial, DeadZoneType::Axial] {
+            for &force_circle in &[false, true] {
+                let mut profile = ProfileConfig::default_x360();
+                profile.ls_axis = StickAxisConfig {
+                    deadzone_type: dz_type,
+                    deadzone: 0.06,
+                    max_zone: 0.95,
+                    anti_deadzone: 0.10,
+                    max_output: 0.90,
+                    max_output_force: force_circle,
+                    sensitivity: 1.2,
+                    vertical_scale: 0.9,
+                    output_curve: OutputCurveKind::EnhancedPrecision,
+                    square_stick: true,
+                    square_stick_roundness: 5.0,
+                    rotation_deg: 35,
+                    invert_x: true,
+                    invert_y: false,
+                    fuzz: 4,
+                    anti_snapback: true,
+                    anti_snapback_delta: 135.0,
+                    anti_snapback_timeout_ms: 50,
+                    ..StickAxisConfig::default()
+                };
+                profile.rs_axis = StickAxisConfig {
+                    output_mode: StickOutputMode::None,
+                    ..StickAxisConfig::default()
+                };
+                profile.l2_axis.hair_trigger = true;
+                profile.l2_axis.max_output = 0.80;
+                profile.button_debounce_ms = 20;
+                profile.ds4_trigger_output_mode = Ds4TriggerOutputMode::DefaultBoth;
+                profile.button_remaps = vec![ButtonRemapEntry {
+                    from: GamepadButton::Cross,
+                    to: Some(GamepadButton::R1),
+                }];
+                profile.sync_from_axes();
+
+                let compiled = compile_profile(&profile);
+                let mut rt_ref = AxisRuntimeState::default();
+                let mut rt_cmp = AxisRuntimeState::default();
+
+                for step in 0u8..=255u8 {
+                    let now_ms = u64::from(step) * 5;
+                    let raw = ControllerState {
+                        lx: step,
+                        ly: 255 - step,
+                        rx: step,
+                        ry: step,
+                        l2: step,
+                        r2: step,
+                        cross: (step % 7) < 3,
+                        ..ControllerState::default()
+                    };
+                    let expected =
+                        map_controller_state_with_runtime(&raw, &profile, &mut rt_ref, now_ms);
+                    let actual = map_controller_state_compiled(
+                        &raw,
+                        &compiled,
+                        &profile,
+                        &mut rt_cmp,
+                        now_ms,
+                    );
+                    assert!(
+                        (actual.lx as i16 - expected.lx as i16).abs() <= 1,
+                        "SquareStick LS.x dz={dz_type:?} force={force_circle} step={step}: {} vs {}",
+                        actual.lx,
+                        expected.lx
+                    );
+                    assert!(
+                        (actual.ly as i16 - expected.ly as i16).abs() <= 1,
+                        "SquareStick LS.y dz={dz_type:?} force={force_circle} step={step}: {} vs {}",
+                        actual.ly,
+                        expected.ly
+                    );
+                    assert_eq!((actual.rx, actual.ry), (128, 128));
+                    assert_eq!(actual.l2, expected.l2);
+                    assert_eq!(actual.r2, expected.r2);
+                    assert_eq!(actual.cross, expected.cross);
+                    assert_eq!(actual.r1, expected.r1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_profile_merges_legacy_fields_and_sanitizes_hostile_floats() {
+        let mut legacy = ProfileConfig::default_x360();
+        legacy.left_stick_deadzone = 0.25;
+        legacy.left_stick_anti_deadzone = 0.15;
+        legacy.trigger_deadzone = 30;
+        legacy.hair_trigger = false;
+        let compiled = compile_profile(&legacy);
+
+        let mut rt_ref = AxisRuntimeState::default();
+        let mut rt_cmp = AxisRuntimeState::default();
+        for v in 0u8..=255u8 {
+            let raw = ControllerState {
+                lx: v,
+                ly: 128,
+                l2: v,
+                r2: v,
+                ..ControllerState::default()
+            };
+            let expected = map_controller_state_with_runtime(&raw, &legacy, &mut rt_ref, 0);
+            let actual = map_controller_state_compiled(&raw, &compiled, &legacy, &mut rt_cmp, 0);
+            assert!((actual.lx as i16 - expected.lx as i16).abs() <= 1);
+            assert!((actual.l2 as i16 - expected.l2 as i16).abs() <= 1);
+            assert!((actual.r2 as i16 - expected.r2 as i16).abs() <= 1);
+        }
+
+        let mut hostile = ProfileConfig::default_x360();
+        hostile.left_stick_deadzone = f32::NAN;
+        hostile.left_stick_anti_deadzone = f32::INFINITY;
+        hostile.right_stick_deadzone = f32::NEG_INFINITY;
+        hostile.l2_axis.deadzone = f32::NAN;
+        hostile.l2_axis.output_curve = OutputCurveKind::CustomBezier;
+        hostile.l2_axis.custom_bezier = "NaN, inf, basura".to_string();
+        let compiled_hostile = compile_profile(&hostile);
+        assert!(compiled_hostile.ls.curve_lut.iter().all(|v| v.is_finite()));
+        assert!(compiled_hostile.l2.curve_lut.iter().all(|v| v.is_finite()));
+
+        let raw = ControllerState {
+            lx: 200,
+            ly: 128,
+            rx: 128,
+            ry: 64,
+            l2: 180,
+            ..ControllerState::default()
+        };
+        let mut rt_a = AxisRuntimeState::default();
+        let mut rt_b = AxisRuntimeState::default();
+        let expected = map_controller_state_with_runtime(&raw, &hostile, &mut rt_a, 0);
+        let actual = map_controller_state_compiled(&raw, &compiled_hostile, &hostile, &mut rt_b, 0);
+        assert_eq!((actual.lx, actual.ly, actual.rx, actual.ry), (expected.lx, expected.ly, expected.rx, expected.ry));
+        assert!((actual.l2 as i16 - expected.l2 as i16).abs() <= 1);
+    }
+
+    #[test]
+    fn rapid_trigger_in_compiled_trigger_axis_actuates_and_releases_mid_travel() {
+        let cfg = TriggerAxisConfig {
+            deadzone: 0.02, // ~5 cuentas crudas
+            max_output: 0.90, // 230
+            rapid_trigger: true,
+            rapid_trigger_press_sensitivity: 10,
+            rapid_trigger_release_sensitivity: 8,
+            ..TriggerAxisConfig::default()
+        };
+        let compiled = CompiledTriggerAxis::from_config(&cfg);
+        assert!(compiled.rapid_trigger);
+        assert_eq!(compiled.rapid_trigger_press_sens, 10);
+        assert_eq!(compiled.rapid_trigger_release_sens, 8);
+
+        let mut rt = RapidTriggerState::default();
+        // Dentro de deadzone -> siempre 0.
+        assert_eq!(compiled.apply_with_rapid_trigger(0, &mut rt), 0);
+        assert_eq!(compiled.apply_with_rapid_trigger(5, &mut rt), 0);
+        // Sube 7 desde 5 (<10) -> aún inactivo.
+        assert_eq!(compiled.apply_with_rapid_trigger(12, &mut rt), 0);
+        // Sube 10 desde 5 (5 + 10 = 15) -> activa al max_output (230).
+        assert_eq!(compiled.apply_with_rapid_trigger(15, &mut rt), 230);
+        // Continúa presionando hasta 180 -> sigue activo y actualiza pico.
+        assert_eq!(compiled.apply_with_rapid_trigger(180, &mut rt), 230);
+        // Suelta solo 5 (<8) -> sigue activo.
+        assert_eq!(compiled.apply_with_rapid_trigger(175, &mut rt), 230);
+        // Suelta 8 desde el pico 180 (172) -> libera inmediatamente en mitad del recorrido.
+        assert_eq!(compiled.apply_with_rapid_trigger(172, &mut rt), 0);
+        // Baja aún más a 150 -> actualiza trough_low a 150.
+        assert_eq!(compiled.apply_with_rapid_trigger(150, &mut rt), 0);
+        // Sube 9 desde 150 (<10) -> aún inactivo.
+        assert_eq!(compiled.apply_with_rapid_trigger(159, &mut rt), 0);
+        // Sube 10 desde 150 (160) -> reactiva instantáneamente sin volver a 0.
+        assert_eq!(compiled.apply_with_rapid_trigger(160, &mut rt), 230);
+        // Al caer dentro de la deadzone libera sin importar la sensibilidad.
+        assert_eq!(compiled.apply_with_rapid_trigger(4, &mut rt), 0);
+
+        // Integración en pipeline completo: paridad compiled vs with_runtime y reset de AxisRuntimeState.
+        let mut profile = ProfileConfig::default_x360();
+        profile.l2_axis = cfg;
+        profile.r2_axis.rapid_trigger = false;
+        profile.sync_from_axes();
+        let compiled_profile = compile_profile(&profile);
+        let mut rt_cmp = AxisRuntimeState::default();
+        let mut rt_ref = AxisRuntimeState::default();
+
+        for &v in &[0u8, 5, 12, 15, 180, 175, 172, 150, 159, 160, 4] {
+            let raw = ControllerState {
+                l2: v,
+                ..ControllerState::default()
+            };
+            let a = map_controller_state_compiled(&raw, &compiled_profile, &profile, &mut rt_cmp, 0);
+            let b = map_controller_state_with_runtime(&raw, &profile, &mut rt_ref, 0);
+            assert_eq!(a.l2, b.l2);
+            assert_eq!(a.l2_btn, a.l2 > 0);
+        }
+
+        // Verificar que AxisRuntimeState::reset limpia RapidTriggerState.
+        let active_raw = ControllerState {
+            l2: 180,
+            ..ControllerState::default()
+        };
+        assert_eq!(
+            map_controller_state_compiled(&active_raw, &compiled_profile, &profile, &mut rt_cmp, 0)
+                .l2,
+            230
+        );
+        rt_cmp.reset();
+        let slight_press = ControllerState {
+            l2: 9, // < press_sens 10 desde trough_low=0 tras reset
+            ..ControllerState::default()
+        };
+        assert_eq!(
+            map_controller_state_compiled(
+                &slight_press,
+                &compiled_profile,
+                &profile,
+                &mut rt_cmp,
+                0
+            )
+            .l2,
+            0
+        );
+    }
+
+    #[test]
+    fn per_button_debounce_override_allows_instant_triangle_while_debouncing_cross() {
+        use crate::calibration::ControllerCalibration;
+
+        let mut profile = ProfileConfig::default_x360();
+        profile.button_debounce_ms = 20;
+        let compiled = compile_profile(&profile);
+
+        let mut cal = ControllerCalibration::default();
+        cal.set_button_debounce_override(GamepadButton::Triangle, Some(0));
+        cal.set_button_debounce_override(GamepadButton::Cross, Some(20));
+        cal.set_button_debounce_override(GamepadButton::Circle, Some(40));
+        let overrides = cal.to_debounce_override_array();
+
+        let mut rt = AxisRuntimeState::default();
+
+        let both_on = ControllerState {
+            triangle: true,
+            cross: true,
+            circle: true,
+            ..ControllerState::default()
+        };
+        let both_off = ControllerState::default();
+
+        // t=100: todos se activan.
+        let o0 = map_controller_state_calibrated(
+            &both_on,
+            Some(&cal),
+            &overrides,
+            &compiled,
+            &profile,
+            &mut rt,
+            100,
+        );
+        assert!(o0.triangle && o0.cross && o0.circle);
+
+        // t=105 (+5 ms): Triangle (0 ms) responde instantáneamente a false; Cross (20 ms) y Circle (40 ms) retienen true.
+        let o1 = map_controller_state_calibrated(
+            &both_off,
+            Some(&cal),
+            &overrides,
+            &compiled,
+            &profile,
+            &mut rt,
+            105,
+        );
+        assert!(!o1.triangle, "Triangle con override 0 ms debe ser instantáneo");
+        assert!(o1.cross, "Cross con 20 ms debe filtrar rebote de 5 ms");
+        assert!(o1.circle, "Circle con 40 ms debe filtrar rebote de 5 ms");
+
+        // t=105 mismo ms: Triangle puede volver a true inmediatamente.
+        let o2 = map_controller_state_calibrated(
+            &ControllerState {
+                triangle: true,
+                ..ControllerState::default()
+            },
+            Some(&cal),
+            &overrides,
+            &compiled,
+            &profile,
+            &mut rt,
+            105,
+        );
+        assert!(o2.triangle);
+        assert!(o2.cross);
+
+        // t=120 (+20 ms): Cross libera a false, Circle (40 ms) aún retiene true.
+        let o3 = map_controller_state_calibrated(
+            &both_off,
+            Some(&cal),
+            &overrides,
+            &compiled,
+            &profile,
+            &mut rt,
+            120,
+        );
+        assert!(!o3.triangle);
+        assert!(!o3.cross);
+        assert!(o3.circle);
+
+        // t=140 (+40 ms): Circle libera finalmente a false.
+        let o4 = map_controller_state_calibrated(
+            &both_off,
+            Some(&cal),
+            &overrides,
+            &compiled,
+            &profile,
+            &mut rt,
+            140,
+        );
+        assert!(!o4.circle);
+    }
+
+    #[test]
+    fn hardware_calibration_runs_before_deadzones_and_snapback_suggestion_suppresses_rebound() {
+        use crate::calibration::{
+            ControllerCalibration, SnapbackAnalyzer, StickCalibration, TriggerCalibration,
+        };
+
+        let cal = ControllerCalibration {
+            ls: StickCalibration {
+                enabled: true,
+                center_x: 140.0,
+                center_y: 118.0,
+                min_x: 12,
+                max_x: 244,
+                min_y: 10,
+                max_y: 246,
+                circularity_error_pct: 1.0,
+            },
+            rs: StickCalibration::default(),
+            l2: TriggerCalibration {
+                enabled: true,
+                rest_min: 14,
+                full_max: 234,
+            },
+            r2: TriggerCalibration::default(),
+            button_debounce_overrides: Default::default(),
+        };
+
+        // Con deadzone = 0.0, un stick con drift (140, 118) queda centrado en (128, 128) exacto gracias a la calibración previa.
+        let mut profile = ProfileConfig::default_x360();
+        profile.ls_axis.deadzone = 0.0;
+        profile.l2_axis.deadzone = 0.0;
+        profile.l2_axis.hair_trigger = false;
+        profile.sync_from_axes();
+        let compiled = compile_profile(&profile);
+        let mut rt = AxisRuntimeState::default();
+
+        let drifted_rest = ControllerState {
+            lx: 140,
+            ly: 118,
+            l2: 14,
+            ..ControllerState::default()
+        };
+        let cal_only = apply_hardware_calibration(&drifted_rest, &cal);
+        assert_eq!((cal_only.lx, cal_only.ly, cal_only.l2), (128, 128, 0));
+
+        let mapped_rest = map_controller_state_calibrated(
+            &drifted_rest,
+            Some(&cal),
+            &[None; 18],
+            &compiled,
+            &profile,
+            &mut rt,
+            0,
+        );
+        assert_eq!((mapped_rest.lx, mapped_rest.ly, mapped_rest.l2), (128, 128, 0));
+
+        let full_x = ControllerState {
+            lx: 244,
+            ly: 118,
+            l2: 234,
+            ..ControllerState::default()
+        };
+        let mapped_full_x = map_controller_state_calibrated(
+            &full_x,
+            Some(&cal),
+            &[None; 18],
+            &compiled,
+            &profile,
+            &mut rt,
+            10,
+        );
+        assert_eq!((mapped_full_x.lx, mapped_full_x.ly, mapped_full_x.l2), (255, 128, 255));
+
+        let full_y = ControllerState {
+            lx: 140,
+            ly: 10,
+            ..ControllerState::default()
+        };
+        let mapped_full_y = map_controller_state_calibrated(
+            &full_y,
+            Some(&cal),
+            &[None; 18],
+            &compiled,
+            &profile,
+            &mut rt,
+            20,
+        );
+        assert_eq!((mapped_full_y.lx, mapped_full_y.ly), (128, 0));
+
+        // Integración SnapbackAnalyzer -> StickAxisConfig: la sugerencia debe suprimir el mismo rebote.
+        let mut analyzer = SnapbackAnalyzer::new();
+        analyzer.record(255, 128, 100);
+        analyzer.record(90, 128, 122);
+        let (delta, timeout_ms) = analyzer.suggested_config().expect("sugerencia anti-snapback");
+
+        let mut sb_profile = ProfileConfig::default_x360();
+        sb_profile.rs_axis.deadzone = 0.0;
+        sb_profile.rs_axis.anti_snapback = true;
+        sb_profile.rs_axis.anti_snapback_delta = delta;
+        sb_profile.rs_axis.anti_snapback_timeout_ms = timeout_ms;
+        sb_profile.sync_from_axes();
+        let sb_compiled = compile_profile(&sb_profile);
+        let mut sb_rt = AxisRuntimeState::default();
+
+        let _ = map_controller_state_calibrated(
+            &ControllerState {
+                rx: 255,
+                ry: 128,
+                ..ControllerState::default()
+            },
+            None,
+            &[None; 18],
+            &sb_compiled,
+            &sb_profile,
+            &mut sb_rt,
+            100,
+        );
+        let suppressed = map_controller_state_calibrated(
+            &ControllerState {
+                rx: 90,
+                ry: 128,
+                ..ControllerState::default()
+            },
+            None,
+            &[None; 18],
+            &sb_compiled,
+            &sb_profile,
+            &mut sb_rt,
+            122,
+        );
+        assert_eq!((suppressed.rx, suppressed.ry), (128, 128));
     }
 }

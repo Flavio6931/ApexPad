@@ -10,27 +10,78 @@ use apexpad_win::win_ext::{pick_folder_dialog, windows_system_dir};
 use eframe::egui::{self, Vec2};
 
 use crate::i18n::{UiLang, tr};
-use crate::ui_widgets::{cyan_link_button, draw_group_box, draw_wpf_button, wpf_int_updown};
+use crate::ui_widgets::{
+    UiPalette, cyan_link_button, draw_group_box, draw_wpf_button, wpf_int_updown,
+};
 
-/// Borradores locales de campos de texto de `Opciones` para emitir `SaveSettings` solo al confirmar
-/// (pérdida de foco o tecla Enter), evitando IPC y reinicios de sockets en cada pulsación.
-#[derive(Default)]
+/// Borradores locales de campos de `Opciones` para emitir `SaveSettings` solo al confirmar
+/// campos de texto (pérdida de foco o tecla Enter) y reflejar interruptores inmediatos sin drift.
 pub struct SettingsDraft {
     initialized: bool,
     pub udp_ip: String,
     pub osc_sender_ip: String,
     pub custom_exe_name: String,
     pub custom_steam_folder: String,
+    pub offline_mode: bool,
+    pub competitive_low_latency: bool,
+}
+
+impl Default for SettingsDraft {
+    fn default() -> Self {
+        let defaults = AppSettings::default();
+        Self {
+            initialized: false,
+            udp_ip: defaults.udp_ip,
+            osc_sender_ip: defaults.osc_sender_ip,
+            custom_exe_name: defaults.custom_exe_name,
+            custom_steam_folder: defaults.custom_steam_folder,
+            offline_mode: defaults.offline_mode,
+            competitive_low_latency: defaults.competitive_low_latency,
+        }
+    }
 }
 
 impl SettingsDraft {
+    /// Sincroniza todos los campos editables del borrador desde la configuración confirmada.
+    pub fn sync_from_settings(&mut self, cfg: &AppSettings) {
+        self.udp_ip = cfg.udp_ip.clone();
+        self.osc_sender_ip = cfg.osc_sender_ip.clone();
+        self.custom_exe_name = cfg.custom_exe_name.clone();
+        self.custom_steam_folder = cfg.custom_steam_folder.clone();
+        self.offline_mode = cfg.offline_mode;
+        self.competitive_low_latency = cfg.competitive_low_latency;
+        self.initialized = true;
+    }
+
+    /// Devuelve `true` si algún campo gestionado por el borrador difiere de `cfg`.
+    pub fn is_dirty(&self, cfg: &AppSettings) -> bool {
+        self.udp_ip.trim() != cfg.udp_ip.trim()
+            || self.osc_sender_ip.trim() != cfg.osc_sender_ip.trim()
+            || self.custom_exe_name.trim() != cfg.custom_exe_name.trim()
+            || self.custom_steam_folder.trim() != cfg.custom_steam_folder.trim()
+            || self.offline_mode != cfg.offline_mode
+            || self.competitive_low_latency != cfg.competitive_low_latency
+    }
+
+    /// Aplica los valores actuales del borrador sobre una copia de `base`.
+    pub fn to_settings(&self, base: &AppSettings) -> AppSettings {
+        let mut out = base.clone();
+        out.udp_ip = self.udp_ip.trim().to_string();
+        out.osc_sender_ip = self.osc_sender_ip.trim().to_string();
+        out.custom_exe_name = self.custom_exe_name.trim().to_string();
+        out.custom_steam_folder = self.custom_steam_folder.trim().to_string();
+        out.offline_mode = self.offline_mode;
+        out.competitive_low_latency = self.competitive_low_latency;
+        out
+    }
+
     fn ensure_initialized(&mut self, cfg: &AppSettings) {
         if !self.initialized {
-            self.udp_ip = cfg.udp_ip.clone();
-            self.osc_sender_ip = cfg.osc_sender_ip.clone();
-            self.custom_exe_name = cfg.custom_exe_name.clone();
-            self.custom_steam_folder = cfg.custom_steam_folder.clone();
-            self.initialized = true;
+            self.sync_from_settings(cfg);
+        } else {
+            // Los interruptores inmediatos siempre reflejan el último snapshot confirmado.
+            self.offline_mode = cfg.offline_mode;
+            self.competitive_low_latency = cfg.competitive_low_latency;
         }
     }
 }
@@ -44,12 +95,14 @@ fn control_exe_path() -> PathBuf {
 }
 
 /// Dibuja un `TextEdit` respaldado por `draft_buf` y confirma contra `target_cfg` únicamente al perder foco o pulsar Enter.
+/// Marca `*any_focused = true` mientras el campo conserva el foco de teclado para evitar emisiones prematuras.
 fn deferred_text_edit(
     ui: &mut egui::Ui,
     width: f32,
     draft_buf: &mut String,
     target_cfg: &mut String,
     hover_text: Option<&str>,
+    any_focused: &mut bool,
 ) -> bool {
     let mut resp = ui.add_sized(
         Vec2::new(width, 20.0),
@@ -76,14 +129,17 @@ fn deferred_text_edit(
             resp.surrender_focus();
         }
         if trimmed != *target_cfg {
-            *target_cfg = trimmed;
+            *target_cfg = trimmed.clone();
+            *draft_buf = trimmed;
             return true;
         }
         *draft_buf = target_cfg.clone();
         return false;
     }
 
-    if !resp.has_focus() && *draft_buf != *target_cfg {
+    if resp.has_focus() {
+        *any_focused = true;
+    } else if *draft_buf != *target_cfg {
         *draft_buf = target_cfg.clone();
     }
     false
@@ -111,6 +167,7 @@ pub fn render_settings_tab_1to1(
     let mut cfg = snap.settings.clone();
     draft.ensure_initialized(&cfg);
     let mut dirty = false;
+    let mut text_has_focus = false;
     let mut action = SettingsAction::None;
 
     egui::ScrollArea::vertical()
@@ -392,23 +449,49 @@ pub fn render_settings_tab_1to1(
                     draw_group_box(&mut cols[0], tr(lang, "Actualizaciones"), |ui| {
                         dirty |= ui
                             .checkbox(
-                                &mut cfg.check_updates_startup,
-                                tr(lang, "Buscar actualizaciones de ApexPad al iniciar"),
+                                &mut draft.offline_mode,
+                                tr(lang, "Modo Offline (cero red / sin actualizaciones)"),
                             )
-                            .on_hover_text(
-                                "Comprueba automáticamente la última versión en GitHub Releases al iniciar el motor",
-                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Bloquea toda conexión de red saliente (WinHTTP / GitHub Releases) para operar 100 % sin conexión.",
+                            ))
                             .changed();
+
+                        let updates_enabled = !draft.offline_mode;
+                        let startup_resp = ui
+                            .add_enabled(
+                                updates_enabled,
+                                egui::Checkbox::new(
+                                    &mut cfg.check_updates_startup,
+                                    tr(lang, "Buscar actualizaciones de ApexPad al iniciar"),
+                                ),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Comprueba automáticamente la última versión en GitHub Releases al iniciar el motor",
+                            ))
+                            .on_disabled_hover_text(tr(
+                                lang,
+                                "Deshabilitado por Modo Offline (desactiva Modo Offline para comprobar actualizaciones).",
+                            ));
+                        if updates_enabled && startup_resp.changed() {
+                            dirty = true;
+                        }
+
+                        let schedule_enabled = updates_enabled && cfg.check_updates_startup;
                         ui.horizontal(|ui| {
-                            ui.label(tr(lang, "Comprobar cada"));
+                            ui.add_enabled_ui(updates_enabled, |ui| {
+                                ui.label(tr(lang, "Comprobar cada"));
+                            });
                             let mut every = cfg.check_every as u16;
-                            if wpf_int_updown(ui, &mut every, 0, 30, cfg.check_updates_startup) {
+                            if wpf_int_updown(ui, &mut every, 0, 30, schedule_enabled) {
                                 cfg.check_every = every as u8;
                                 dirty = true;
                             }
                             let unit_keys = ["Horas", "Días"];
                             let cur = tr(lang, unit_keys[cfg.check_every_unit.min(1) as usize]);
-                            ui.add_enabled_ui(cfg.check_updates_startup, |ui| {
+                            ui.add_enabled_ui(schedule_enabled, |ui| {
                                 egui::ComboBox::from_id_salt("opt_upd_unit")
                                     .width(75.0)
                                     .selected_text(cur)
@@ -472,6 +555,17 @@ pub fn render_settings_tab_1to1(
                             }
                         });
 
+                        dirty |= ui
+                            .checkbox(
+                                &mut draft.competitive_low_latency,
+                                tr(lang, "Modo Competitivo (MMCSS Games + cero I/O en juego)"),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Activa la prioridad MMCSS \"Games\" + hilo TIME_CRITICAL y omite escrituras de registro en disco durante la partida para minimizar jitter.",
+                            ))
+                            .changed();
+
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(tr(lang, "Nombre del exe personalizado")).on_hover_text(
@@ -484,6 +578,7 @@ pub fn render_settings_tab_1to1(
                                 &mut draft.custom_exe_name,
                                 &mut cfg.custom_exe_name,
                                 Some("Pulsa Enter o sal del campo para aplicar."),
+                                &mut text_has_focus,
                             );
                             if draw_wpf_button(ui, "?", Vec2::new(22.0, 20.0), true)
                                 .on_hover_text(
@@ -513,6 +608,7 @@ pub fn render_settings_tab_1to1(
                                     &mut draft.custom_steam_folder,
                                     &mut cfg.custom_steam_folder,
                                     Some("Pulsa Enter o sal del campo para guardar la ruta de Steam."),
+                                    &mut text_has_focus,
                                 );
                                 if ui
                                     .add_sized(
@@ -552,6 +648,7 @@ pub fn render_settings_tab_1to1(
                                     &mut draft.udp_ip,
                                     &mut cfg.udp_ip,
                                     Some("Dirección loopback local (127.0.0.1 o ::1). Pulsa Enter o sal del campo para aplicar."),
+                                    &mut text_has_focus,
                                 );
                                 ui.label(tr(lang, "Puerto"));
                                 dirty |= wpf_int_updown(ui, &mut cfg.udp_port, 1, 65535, cfg.use_udp_server);
@@ -615,6 +712,7 @@ pub fn render_settings_tab_1to1(
                                         &mut draft.osc_sender_ip,
                                         &mut cfg.osc_sender_ip,
                                         Some("Dirección loopback local (127.0.0.1 o ::1). Pulsa Enter o sal del campo para aplicar."),
+                                        &mut text_has_focus,
                                     );
                                 });
                             });
@@ -685,12 +783,29 @@ pub fn render_settings_tab_1to1(
                                 }
                                 ui.end_row();
 
-                                if cyan_link_button(ui, tr(lang, "Buscar actualizaciones"))
-                                    .on_hover_text(
-                                        "Consulta en vivo la última versión disponible en GitHub Releases",
-                                    )
-                                    .clicked()
-                                {
+                                let updates_enabled = !draft.offline_mode;
+                                let update_resp = if updates_enabled {
+                                    cyan_link_button(ui, tr(lang, "Buscar actualizaciones"))
+                                        .on_hover_text(tr(
+                                            lang,
+                                            "Consulta en vivo la última versión disponible en GitHub Releases",
+                                        ))
+                                } else {
+                                    let pal = UiPalette::from_ui(ui);
+                                    let rich = egui::RichText::new(tr(
+                                        lang,
+                                        "Buscar actualizaciones",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.disabled_text)
+                                    .underline();
+                                    ui.add_enabled(false, egui::Button::new(rich).frame(false))
+                                        .on_disabled_hover_text(tr(
+                                            lang,
+                                            "Deshabilitado por Modo Offline (desactiva Modo Offline para comprobar actualizaciones).",
+                                        ))
+                                };
+                                if updates_enabled && update_resp.clicked() {
                                     action = SettingsAction::CheckUpdates;
                                 }
                                 if cyan_link_button(ui, tr(lang, "Registro de cambios")).clicked() {
@@ -703,8 +818,113 @@ pub fn render_settings_tab_1to1(
             });
     });
 
-    if dirty && matches!(action, SettingsAction::None) {
-        return SettingsAction::SaveSettings(cfg);
+    let draft_dirty = !text_has_focus && draft.is_dirty(&cfg);
+    if (dirty || draft_dirty) && matches!(action, SettingsAction::None) {
+        let saved = if text_has_focus {
+            cfg.offline_mode = draft.offline_mode;
+            cfg.competitive_low_latency = draft.competitive_low_latency;
+            cfg
+        } else {
+            draft.to_settings(&cfg)
+        };
+        return SettingsAction::SaveSettings(saved);
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexpad_core::auto_profile::AutoProfileStore;
+
+    fn sample_snapshot(settings: AppSettings) -> EngineSnapshot {
+        EngineSnapshot {
+            service_active: true,
+            vigem_connected: true,
+            hidhide_available: false,
+            settings,
+            engine_pid: 1234,
+            engine_ram_mb: 3.5,
+            profiles_dir: String::new(),
+            log_path: String::new(),
+            controllers: Vec::new(),
+            profiles: Vec::new(),
+            logs: Vec::new(),
+            last_status: String::new(),
+            auto_profiles: AutoProfileStore::default(),
+            udp_active: false,
+            osc_active: false,
+            active_foreground_app: String::new(),
+            output_slots: Vec::new(),
+            monitors: Vec::new(),
+            latest_release_info: None,
+            calibrations: Default::default(),
+        }
+    }
+
+    #[test]
+    fn settings_draft_default_sync_dirty_and_to_settings_handle_offline_and_competitive() {
+        let defaults = AppSettings::default();
+        let mut draft = SettingsDraft::default();
+        assert!(draft.offline_mode);
+        assert!(draft.competitive_low_latency);
+        assert!(!draft.is_dirty(&defaults));
+
+        let custom = AppSettings {
+            udp_ip: "127.0.0.2".to_string(),
+            osc_sender_ip: "::1".to_string(),
+            custom_exe_name: "ApexCustom".to_string(),
+            custom_steam_folder: r"C:\Steam".to_string(),
+            offline_mode: false,
+            competitive_low_latency: false,
+            ..AppSettings::default()
+        };
+        draft.sync_from_settings(&custom);
+        assert!(!draft.offline_mode);
+        assert!(!draft.competitive_low_latency);
+        assert!(!draft.is_dirty(&custom));
+
+        draft.offline_mode = true;
+        assert!(draft.is_dirty(&custom));
+        let applied = draft.to_settings(&custom);
+        assert!(applied.offline_mode);
+        assert!(!applied.competitive_low_latency);
+        assert_eq!(applied.udp_ip, "127.0.0.2");
+        assert_eq!(applied.osc_sender_ip, "::1");
+        assert_eq!(applied.custom_exe_name, "ApexCustom");
+        assert_eq!(applied.custom_steam_folder, r"C:\Steam");
+
+        draft.competitive_low_latency = true;
+        let applied_both = draft.to_settings(&custom);
+        assert!(applied_both.offline_mode);
+        assert!(applied_both.competitive_low_latency);
+    }
+
+    #[test]
+    fn settings_tab_renders_headless_in_offline_and_online_modes() {
+        let ctx = egui::Context::default();
+        for (offline_mode, competitive_low_latency, lang) in [
+            (true, true, UiLang::Es),
+            (false, true, UiLang::Es),
+            (true, false, UiLang::En),
+            (false, false, UiLang::En),
+        ] {
+            let settings = AppSettings {
+                offline_mode,
+                competitive_low_latency,
+                check_updates_startup: true,
+                ..AppSettings::default()
+            };
+            let snap = sample_snapshot(settings);
+            let mut draft = SettingsDraft::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let act =
+                    render_settings_tab_1to1(ui, &snap, &mut draft, std::ptr::null_mut(), lang);
+                assert!(matches!(act, SettingsAction::None));
+            });
+            out.textures_delta.clear();
+            assert_eq!(draft.offline_mode, offline_mode);
+            assert_eq!(draft.competitive_low_latency, competitive_low_latency);
+        }
+    }
 }

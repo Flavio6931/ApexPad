@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use apexpad_core::calibration::normalize_calibration_mac;
 use apexpad_core::ipc::{ControllerSnapshot, EngineSnapshot, IpcRequest, IpcResponse, OutputSlotSnapshot};
 use apexpad_core::profile::{ProfileConfig, canonical_profile_stem, is_default_profile_name};
 use apexpad_core::state::{ConnectionType, OutputTargetKind, RgbColor};
@@ -1743,6 +1744,13 @@ impl ApexClassicUi {
                 .or_else(|| snap.controllers.first())
                 .cloned()
         });
+        let controller_calibration = self.snapshot.as_ref().and_then(|s| {
+            let c = controller_snap.as_ref()?;
+            normalize_calibration_mac(&c.mac)
+                .and_then(|mac| s.calibrations.get(&mac))
+                .or_else(|| s.calibrations.get(&c.mac))
+                .cloned()
+        });
         let lang = self.current_lang();
         let target_slot = controller_snap.as_ref().map(|c| c.slot).unwrap_or(0);
 
@@ -1752,6 +1760,7 @@ impl ApexClassicUi {
                 editor,
                 &available_profiles,
                 controller_snap.as_ref(),
+                controller_calibration.as_ref(),
                 self.own_hwnd,
                 lang,
             )
@@ -1799,6 +1808,15 @@ impl ApexClassicUi {
             }
             EditorAction::CalibrateGyro => {
                 self.send_cmd(IpcRequest::CalibrateGyro { slot: target_slot });
+            }
+            EditorAction::CalibrateStickCenter => {
+                self.send_cmd(IpcRequest::CalibrateStickCenter { slot: target_slot });
+            }
+            EditorAction::SaveCalibration { mac, calibration } => {
+                self.send_cmd(IpcRequest::SaveControllerCalibration { mac, calibration });
+            }
+            EditorAction::ResetCalibration { mac } => {
+                self.send_cmd(IpcRequest::ResetControllerCalibration { mac });
             }
             EditorAction::KeepWindowSize(size) => {
                 self.kept_window_size = Some(size);

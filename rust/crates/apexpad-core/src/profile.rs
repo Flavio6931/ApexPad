@@ -75,6 +75,10 @@ const fn default_u8_1() -> u8 {
     1
 }
 
+const fn default_rapid_trigger_sensitivity() -> u8 {
+    8
+}
+
 const fn default_touchpad_min_threshold() -> f32 {
     1.0
 }
@@ -324,6 +328,14 @@ pub struct TriggerAxisConfig {
     pub sensitivity: f32,
     pub output_curve: OutputCurveKind,
     pub hair_trigger: bool,
+    /// Activa Rapid Trigger dinámico (activación/liberación instantánea por desplazamiento relativo).
+    pub rapid_trigger: bool,
+    /// Sensibilidad de activación Rapid Trigger en cuentas crudas (`1..=120`, defecto `8`).
+    #[serde(default = "default_rapid_trigger_sensitivity")]
+    pub rapid_trigger_press_sensitivity: u8,
+    /// Sensibilidad de liberación Rapid Trigger en cuentas crudas (`1..=120`, defecto `8`).
+    #[serde(default = "default_rapid_trigger_sensitivity")]
+    pub rapid_trigger_release_sensitivity: u8,
     #[serde(default = "default_custom_bezier")]
     pub custom_bezier: String,
 }
@@ -338,6 +350,9 @@ impl Default for TriggerAxisConfig {
             sensitivity: 1.0,
             output_curve: OutputCurveKind::Linear,
             hair_trigger: false,
+            rapid_trigger: false,
+            rapid_trigger_press_sensitivity: 8,
+            rapid_trigger_release_sensitivity: 8,
             custom_bezier: default_custom_bezier(),
         }
     }
@@ -384,7 +399,7 @@ fn sanitize_range(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 pub struct ProfileConfig {
     pub name: String,
     pub output_target: OutputTargetKind,
-    /// Tasa de sondeo BT DS4: 1 = 1000 Hz (1 ms), 4 = 250 Hz (4 ms), 0 = máximo.
+    /// Tasa de sondeo BT DS4: 0 = máximo sin throttle (~1000 Hz, `0xC0`), 1 = 1000 Hz (1 ms), 4 = 250 Hz (4 ms).
     pub bt_poll_rate: u8,
     pub left_stick_deadzone: f32,
     pub left_stick_anti_deadzone: f32,
@@ -753,6 +768,7 @@ impl ProfileConfig {
 
     /// Sincroniza los campos legados a partir de las estructuras detalladas de ejes, panel táctil, giroscopio y acciones especiales.
     pub fn sync_from_axes(&mut self) {
+        self.bt_poll_rate = self.bt_poll_rate.min(16);
         self.left_stick_deadzone = sanitize_range(self.ls_axis.deadzone, 0.0, 0.95, 0.08);
         self.left_stick_anti_deadzone = sanitize_range(self.ls_axis.anti_deadzone, 0.0, 0.95, 0.0);
         self.right_stick_deadzone = sanitize_range(self.rs_axis.deadzone, 0.0, 0.95, 0.08);
@@ -760,6 +776,14 @@ impl ProfileConfig {
         let l2_dz = sanitize_range(self.l2_axis.deadzone, 0.0, 0.95, 0.02);
         self.trigger_deadzone = (l2_dz * 255.0).round().clamp(0.0, 255.0) as u8;
         self.hair_trigger = self.l2_axis.hair_trigger;
+        self.l2_axis.rapid_trigger_press_sensitivity =
+            self.l2_axis.rapid_trigger_press_sensitivity.clamp(1, 120);
+        self.l2_axis.rapid_trigger_release_sensitivity =
+            self.l2_axis.rapid_trigger_release_sensitivity.clamp(1, 120);
+        self.r2_axis.rapid_trigger_press_sensitivity =
+            self.r2_axis.rapid_trigger_press_sensitivity.clamp(1, 120);
+        self.r2_axis.rapid_trigger_release_sensitivity =
+            self.r2_axis.rapid_trigger_release_sensitivity.clamp(1, 120);
         self.touchpad_as_mouse = self.touchpad_mode == TouchpadMode::Mouse;
         self.gyro_min_cutoff = sanitize_range(self.gyro_min_cutoff, 0.05, 50.0, 1.0);
         self.gyro_beta = sanitize_range(self.gyro_beta, 0.0, 10.0, 0.007);
@@ -780,6 +804,7 @@ impl ProfileConfig {
     /// Migra en memoria un perfil `.toml` antiguo (sin bloques `ls_axis`/`rs_axis`/`l2_axis`/`r2_axis`)
     /// copiando los valores legados hacia las nuevas estructuras sin sobreescribir perfiles ya migrados.
     pub fn upgrade_legacy_if_needed(&mut self) {
+        self.bt_poll_rate = self.bt_poll_rate.min(16);
         let default_stick = StickAxisConfig::default();
         if self.ls_axis == default_stick {
             let dz = sanitize_range(self.left_stick_deadzone, 0.0, 0.95, default_stick.deadzone);
@@ -1397,5 +1422,69 @@ b = 0
         let encoded = toml::to_string_pretty(&p).expect("serialize full parity profile");
         let decoded: ProfileConfig = toml::from_str(&encoded).expect("deserialize full parity profile");
         assert_eq!(decoded, p);
+    }
+
+    #[test]
+    fn bt_poll_rate_zero_is_preserved_across_normalize_save_load_and_rename() {
+        let dir = std::env::temp_dir().join(format!("apexpad_rs_bt0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut p = ProfileConfig::default_x360();
+        p.name = "BtZero".to_string();
+        p.bt_poll_rate = 0;
+        p.sync_from_axes();
+        assert_eq!(p.bt_poll_rate, 0);
+        p.upgrade_legacy_if_needed();
+        assert_eq!(p.bt_poll_rate, 0);
+
+        save_profile(&dir, &p).expect("save bt_poll_rate=0 profile");
+        let loaded = ensure_and_load_profiles(&dir);
+        let found = loaded
+            .iter()
+            .find(|item| item.name == "BtZero")
+            .expect("loaded BtZero profile");
+        assert_eq!(found.bt_poll_rate, 0);
+
+        let renamed = rename_profile(&dir, "BtZero", "BtZeroRenamed").expect("rename BtZero");
+        assert_eq!(renamed.bt_poll_rate, 0);
+
+        // Valores fuera de rango se acotan a 16 sin tocar el caso 0.
+        let mut over = ProfileConfig::default_x360();
+        over.bt_poll_rate = 40;
+        over.sync_from_axes();
+        assert_eq!(over.bt_poll_rate, 16);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trigger_rapid_trigger_fields_default_safely_clamp_and_roundtrip() {
+        let legacy_trigger = r#"
+deadzone = 0.05
+hair_trigger = false
+"#;
+        let parsed: TriggerAxisConfig =
+            toml::from_str(legacy_trigger).expect("parse legacy trigger without rapid_trigger");
+        assert!(!parsed.rapid_trigger);
+        assert_eq!(parsed.rapid_trigger_press_sensitivity, 8);
+        assert_eq!(parsed.rapid_trigger_release_sensitivity, 8);
+
+        let mut profile = ProfileConfig::default_x360();
+        profile.l2_axis.rapid_trigger = true;
+        profile.l2_axis.rapid_trigger_press_sensitivity = 0;
+        profile.l2_axis.rapid_trigger_release_sensitivity = 250;
+        profile.r2_axis.rapid_trigger = true;
+        profile.r2_axis.rapid_trigger_press_sensitivity = 12;
+        profile.r2_axis.rapid_trigger_release_sensitivity = 6;
+        profile.sync_from_axes();
+        assert_eq!(profile.l2_axis.rapid_trigger_press_sensitivity, 1);
+        assert_eq!(profile.l2_axis.rapid_trigger_release_sensitivity, 120);
+        assert_eq!(profile.r2_axis.rapid_trigger_press_sensitivity, 12);
+        assert_eq!(profile.r2_axis.rapid_trigger_release_sensitivity, 6);
+
+        let encoded = toml::to_string_pretty(&profile).expect("serialize rapid trigger profile");
+        let decoded: ProfileConfig =
+            toml::from_str(&encoded).expect("deserialize rapid trigger profile");
+        assert_eq!(decoded, profile);
     }
 }

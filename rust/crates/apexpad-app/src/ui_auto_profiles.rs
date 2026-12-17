@@ -864,6 +864,7 @@ mod tests {
             output_slots: Vec::new(),
             monitors: Vec::new(),
             latest_release_info: None,
+            calibrations: Default::default(),
         }
     }
 

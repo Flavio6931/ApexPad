@@ -5,6 +5,10 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
+use apexpad_core::calibration::{
+    ButtonBounceTracker, ControllerCalibration, MAX_BUTTON_DEBOUNCE_OVERRIDE_MS, SnapbackAnalyzer,
+    StickSweepTracker, TriggerSweepTracker, normalize_calibration_mac,
+};
 use apexpad_core::ipc::{ControllerSnapshot, is_button_pressed_in_mask};
 use apexpad_core::mapping::{compute_lightbar_color, eval_custom_bezier, parse_bezier_points};
 use apexpad_core::profile::{
@@ -23,8 +27,8 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, TextureHandl
 use crate::i18n::{UiLang, tr};
 use crate::icon::PadDiagramAtlas;
 use crate::ui_widgets::{
-    ACCENT_CYAN, BAT_RED, BORDER_DARK, DISABLED_TEXT, SECONDARY_BLUE, UiPalette,
-    draw_subtab_strip, draw_wpf_button, pick_open_exe_dialog, pick_save_toml_dialog,
+    ACCENT_CYAN, BAT_AMBER, BAT_GREEN, BAT_RED, BORDER_DARK, DISABLED_TEXT, SECONDARY_BLUE,
+    UiPalette, draw_subtab_strip, draw_wpf_button, pick_open_exe_dialog, pick_save_toml_dialog,
     wpf_double_updown, wpf_i16_updown,
 };
 
@@ -49,6 +53,14 @@ pub enum EditorAction {
     TestRumbleMotor { heavy: u8, light: u8 },
     PreviewLightbar(Option<RgbColor>),
     CalibrateGyro,
+    CalibrateStickCenter,
+    SaveCalibration {
+        mac: String,
+        calibration: ControllerCalibration,
+    },
+    ResetCalibration {
+        mac: String,
+    },
     KeepWindowSize([f32; 2]),
     Status(String),
 }
@@ -194,6 +206,18 @@ pub struct ProfileEditorState {
     last_preview_color: Option<RgbColor>,
     last_preview_sent_at: Option<Instant>,
     preview_clock_start: Instant,
+    sweep_active: bool,
+    ls_sweep: StickSweepTracker,
+    rs_sweep: StickSweepTracker,
+    l2_sweep: TriggerSweepTracker,
+    r2_sweep: TriggerSweepTracker,
+    snapback_ls: SnapbackAnalyzer,
+    snapback_rs: SnapbackAnalyzer,
+    bounce_tracker: ButtonBounceTracker,
+    selected_debounce_btn: GamepadButton,
+    debounce_override_draft: Option<u16>,
+    calibration_clock_start: Instant,
+    last_cal_mac: String,
 }
 
 impl ProfileEditorState {
@@ -244,6 +268,18 @@ impl ProfileEditorState {
             last_preview_color: None,
             last_preview_sent_at: None,
             preview_clock_start: Instant::now(),
+            sweep_active: false,
+            ls_sweep: StickSweepTracker::new(128.0, 128.0),
+            rs_sweep: StickSweepTracker::new(128.0, 128.0),
+            l2_sweep: TriggerSweepTracker::new(0),
+            r2_sweep: TriggerSweepTracker::new(0),
+            snapback_ls: SnapbackAnalyzer::new(),
+            snapback_rs: SnapbackAnalyzer::new(),
+            bounce_tracker: ButtonBounceTracker::new(),
+            selected_debounce_btn: GamepadButton::Triangle,
+            debounce_override_draft: None,
+            calibration_clock_start: Instant::now(),
+            last_cal_mac: String::new(),
         }
     }
 
@@ -704,6 +740,7 @@ pub fn render_profile_editor_1to1(
     state: &mut ProfileEditorState,
     available_profiles: &[ProfileConfig],
     controller_snap: Option<&ControllerSnapshot>,
+    controller_calibration: Option<&ControllerCalibration>,
     hwnd_owner: *mut c_void,
     lang: UiLang,
 ) -> EditorAction {
@@ -778,10 +815,11 @@ pub fn render_profile_editor_1to1(
                                 EditorLeftTab::ControllerReadings => {
                                     render_controller_readings_left_tab(
                                         ui,
-                                        &state.profile,
+                                        state,
                                         controller_snap,
-                                    );
-                                    EditorAction::None
+                                        controller_calibration,
+                                        lang,
+                                    )
                                 }
                             };
                             if matches!(action, EditorAction::None)
@@ -1966,35 +2004,220 @@ fn render_special_actions_left_tab(
 // COLUMNA IZQUIERDA — 3: CONTROLLER READINGS EN TIEMPO REAL (`wpf_03`)
 // ================================================================================================
 
+/// Orden visual de los 18 botones digitales en el tester (destacando primero los botones frontales y `△ Triángulo`).
+const TESTER_BUTTONS: [(GamepadButton, &str, &str); 18] = [
+    (GamepadButton::Triangle, "△", "△ Triángulo"),
+    (GamepadButton::Circle, "○", "○ Círculo"),
+    (GamepadButton::Cross, "✕", "✕ Cruz"),
+    (GamepadButton::Square, "□", "□ Cuadrado"),
+    (GamepadButton::L1, "L1", "L1"),
+    (GamepadButton::R1, "R1", "R1"),
+    (GamepadButton::L2Btn, "L2", "L2"),
+    (GamepadButton::R2Btn, "R2", "R2"),
+    (GamepadButton::DpadUp, "↑", "↑ Cruceta Arriba"),
+    (GamepadButton::DpadDown, "↓", "↓ Cruceta Abajo"),
+    (GamepadButton::DpadLeft, "←", "← Cruceta Izquierda"),
+    (GamepadButton::DpadRight, "→", "→ Cruceta Derecha"),
+    (GamepadButton::L3, "L3", "L3"),
+    (GamepadButton::R3, "R3", "R3"),
+    (GamepadButton::Share, "Share", "Share"),
+    (GamepadButton::Options, "Opt", "Options"),
+    (GamepadButton::Ps, "PS", "PS"),
+    (GamepadButton::TouchButton, "Touch", "Click táctil"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DebounceOverrideMode {
+    GlobalProfile,
+    InstantZero,
+    CustomMs,
+}
+
+impl DebounceOverrideMode {
+    const fn from_draft(draft: Option<u16>) -> Self {
+        match draft {
+            None => Self::GlobalProfile,
+            Some(0) => Self::InstantZero,
+            Some(_) => Self::CustomMs,
+        }
+    }
+
+    const fn label_es(self) -> &'static str {
+        match self {
+            Self::GlobalProfile => "Perfil global",
+            Self::InstantZero => "0 ms instantáneo",
+            Self::CustomMs => "Personalizado (ms)",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ButtonTileVisual {
+    pressed: bool,
+    selected: bool,
+    presses: u32,
+    bounces: u32,
+    has_override: bool,
+}
+
+fn tester_button_label(btn: GamepadButton, lang: UiLang) -> &'static str {
+    let es = TESTER_BUTTONS
+        .iter()
+        .find_map(|&(b, _, full)| (b == btn).then_some(full))
+        .unwrap_or("△ Triángulo");
+    tr(lang, es)
+}
+
+fn circularity_status_color(err_pct: f32) -> Color32 {
+    if err_pct <= 8.0 {
+        BAT_GREEN
+    } else if err_pct <= 14.0 {
+        BAT_AMBER
+    } else {
+        BAT_RED
+    }
+}
+
+fn format_debounce_override_summary(
+    override_ms: Option<u16>,
+    profile_ms: u16,
+    lang: UiLang,
+) -> String {
+    match override_ms {
+        None => format!("{} ({profile_ms} ms)", tr(lang, "Perfil global")),
+        Some(0) => tr(lang, "0 ms instantáneo").to_string(),
+        Some(ms) => format!("{ms} ms"),
+    }
+}
+
+/// Dibuja la pestaña `Controller Readings`: lecturas 2D/SixAxis/IMU clásicas arriba y
+/// bloques interactivos de calibración por MAC, anti-snapback y tester digital debajo.
 fn render_controller_readings_left_tab(
     ui: &mut egui::Ui,
-    profile: &ProfileConfig,
+    state: &mut ProfileEditorState,
     controller_snap: Option<&ControllerSnapshot>,
+    controller_calibration: Option<&ControllerCalibration>,
+    lang: UiLang,
+) -> EditorAction {
+    let now_ms = state.calibration_clock_start.elapsed().as_millis() as u64;
+    let active_mac = controller_snap.and_then(|s| normalize_calibration_mac(&s.mac));
+
+    // Sincronizar analizadores y borrador de debounce si cambió el mando activo.
+    let current_mac_key = active_mac.as_deref().unwrap_or("");
+    if current_mac_key != state.last_cal_mac {
+        state.last_cal_mac.clear();
+        state.last_cal_mac.push_str(current_mac_key);
+        state.sweep_active = false;
+        state.snapback_ls.reset();
+        state.snapback_rs.reset();
+        state.bounce_tracker.reset();
+        state.debounce_override_draft = controller_calibration
+            .and_then(|c| c.button_debounce_override(state.selected_debounce_btn));
+    }
+
+    if let Some(snap) = controller_snap {
+        if state.sweep_active {
+            state.ls_sweep.record(snap.raw_lx, snap.raw_ly);
+            state.rs_sweep.record(snap.raw_rx, snap.raw_ry);
+            state.l2_sweep.record(snap.raw_l2);
+            state.r2_sweep.record(snap.raw_r2);
+        }
+        state.snapback_ls.record(snap.raw_lx, snap.raw_ly, now_ms);
+        state.snapback_rs.record(snap.raw_rx, snap.raw_ry, now_ms);
+        state.bounce_tracker.record_mask(snap.buttons_mask, now_ms);
+    }
+
+    let mut action = EditorAction::None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("editor_controller_readings_scroll")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 4,
+                    top: 0,
+                    bottom: 8,
+                })
+                .show(ui, |ui| {
+                    let pal = UiPalette::from_ui(ui);
+                    if let Some(snap) = controller_snap {
+                        draw_controller_readings_live_summary(ui, &state.profile, snap);
+                    } else {
+                        egui::Frame::new()
+                            .fill(pal.bg)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .inner_margin(egui::Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_min_size(Vec2::new(ui.available_width(), 96.0));
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "No hay mando conectado.\nConecta un mando para ver las lecturas en tiempo real.",
+                                        )
+                                        .size(12.5)
+                                        .color(pal.disabled_text),
+                                    );
+                                });
+                            });
+                    }
+
+                    ui.add_space(6.0);
+
+                    // Bloque A — Calibración por MAC (LS/RS + L2/R2).
+                    let act_a = draw_readings_calibration_group(
+                        ui,
+                        state,
+                        controller_snap,
+                        controller_calibration,
+                        active_mac.as_deref(),
+                        lang,
+                    );
+                    if matches!(action, EditorAction::None) && !matches!(act_a, EditorAction::None)
+                    {
+                        action = act_a;
+                    }
+
+                    ui.add_space(4.0);
+
+                    // Bloque B — Analizador de Anti-Snapback (LS / RS).
+                    let act_b = draw_readings_snapback_group(ui, state, lang);
+                    if matches!(action, EditorAction::None) && !matches!(act_b, EditorAction::None)
+                    {
+                        action = act_b;
+                    }
+
+                    ui.add_space(4.0);
+
+                    // Bloque C — Tester Digital y Debounce Individual (Triángulo △ y 18 botones).
+                    let act_c = draw_readings_button_tester_group(
+                        ui,
+                        state,
+                        controller_snap,
+                        controller_calibration,
+                        active_mac.as_deref(),
+                        lang,
+                    );
+                    if matches!(action, EditorAction::None) && !matches!(act_c, EditorAction::None)
+                    {
+                        action = act_c;
+                    }
+                });
+        });
+
+    action
+}
+
+/// Dibuja las lecturas clásicas 2D/SixAxis/L2-R2/IMU idénticas a `ControllerReadingsControl.xaml`.
+fn draw_controller_readings_live_summary(
+    ui: &mut egui::Ui,
+    profile: &ProfileConfig,
+    snap: &ControllerSnapshot,
 ) {
     let pal = UiPalette::from_ui(ui);
     let readings_border = if pal.dark { READINGS_BORDER } else { pal.border };
-    let Some(snap) = controller_snap else {
-        egui::Frame::new()
-            .fill(pal.bg)
-            .stroke(Stroke::new(1.0, pal.border))
-            .inner_margin(egui::Margin::same(16))
-            .show(ui, |ui| {
-                ui.set_min_size(Vec2::new(
-                    ui.available_width(),
-                    (ui.available_height() - 4.0).max(200.0),
-                ));
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            "No hay mando conectado.\nConecta un mando para ver las lecturas en tiempo real.",
-                        )
-                        .size(12.5)
-                        .color(pal.disabled_text),
-                    );
-                });
-            });
-        return;
-    };
 
     let avail_w = ui.available_width().max(360.0);
 
@@ -2283,6 +2506,801 @@ fn render_controller_readings_left_tab(
             },
         );
     });
+}
+
+/// Bloque A — Calibración persistente por dirección MAC (centros, barrido 360°, circularidad y topes L2/R2).
+fn draw_readings_calibration_group(
+    ui: &mut egui::Ui,
+    state: &mut ProfileEditorState,
+    controller_snap: Option<&ControllerSnapshot>,
+    controller_calibration: Option<&ControllerCalibration>,
+    active_mac: Option<&str>,
+    lang: UiLang,
+) -> EditorAction {
+    let mut action = EditorAction::None;
+    let pal = UiPalette::from_ui(ui);
+
+    draw_editor_group_box(
+        ui,
+        tr(lang, "Calibración por MAC (LS/RS + L2/R2)"),
+        240.0,
+        |ui| {
+            let has_active_cal = controller_calibration.is_some_and(|c| {
+                c.ls.enabled
+                    || c.rs.enabled
+                    || c.l2.enabled
+                    || c.r2.enabled
+                    || !c.button_debounce_overrides.is_empty()
+            });
+
+            if let Some(mac) = active_mac {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                    ui.label(
+                        egui::RichText::new(format!("MAC: {mac}"))
+                            .size(11.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    let (badge_txt, badge_col) = if has_active_cal {
+                        (tr(lang, "Calibración activa"), BAT_GREEN)
+                    } else {
+                        (tr(lang, "Sin calibrar"), pal.disabled_text)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("· {badge_txt}"))
+                            .size(11.5)
+                            .color(badge_col),
+                    );
+                });
+            } else {
+                let warn_msg = if controller_snap.is_none() {
+                    tr(
+                        lang,
+                        "Sin mando conectado — conecta un mando para calibrar por MAC.",
+                    )
+                } else {
+                    tr(lang, "MAC no disponible para este mando.")
+                };
+                ui.label(egui::RichText::new(warn_msg).size(11.5).color(BAT_AMBER));
+            }
+
+            let ls_cx = controller_calibration.map_or(128.0, |c| c.ls.center_x);
+            let ls_cy = controller_calibration.map_or(128.0, |c| c.ls.center_y);
+            let rs_cx = controller_calibration.map_or(128.0, |c| c.rs.center_x);
+            let rs_cy = controller_calibration.map_or(128.0, |c| c.rs.center_y);
+
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} LS ({ls_cx:.1}, {ls_cy:.1}) · RS ({rs_cx:.1}, {rs_cy:.1})",
+                    tr(lang, "Centros:")
+                ))
+                .size(11.5)
+                .color(pal.text),
+            );
+
+            if state.sweep_active {
+                let ls_sec = state.ls_sweep.sectors_covered();
+                let rs_sec = state.rs_sweep.sectors_covered();
+                let ls_err = state.ls_sweep.circularity_error_pct();
+                let rs_err = state.rs_sweep.circularity_error_pct();
+                let (lx0, lx1, ly0, ly1) = state.ls_sweep.bounds();
+                let (rx0, rx1, ry0, ry1) = state.rs_sweep.bounds();
+
+                ui.label(
+                    egui::RichText::new(tr(
+                        lang,
+                        "Gira ambos sticks 360° al tope y pulsa L2/R2 a fondo, luego guarda.",
+                    ))
+                    .size(11.0)
+                    .color(ACCENT_CYAN),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} LS: {ls_sec}/36 · RS: {rs_sec}/36",
+                            tr(lang, "Sectores 360°:")
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(ACCENT_CYAN),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Circularidad:"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("LS {ls_err:.1}%"))
+                            .size(11.5)
+                            .color(circularity_status_color(ls_err)),
+                    );
+                    ui.label(egui::RichText::new("·").size(11.5).color(pal.disabled_text));
+                    ui.label(
+                        egui::RichText::new(format!("RS {rs_err:.1}%"))
+                            .size(11.5)
+                            .color(circularity_status_color(rs_err)),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "LS X:{lx0}..{lx1} Y:{ly0}..{ly1} · RS X:{rx0}..{rx1} Y:{ry0}..{ry1}"
+                    ))
+                    .size(10.5)
+                    .color(pal.disabled_text),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} L2 {}..{} · R2 {}..{}",
+                        tr(lang, "Gatillos:"),
+                        state.l2_sweep.rest_min(),
+                        state.l2_sweep.full_max(),
+                        state.r2_sweep.rest_min(),
+                        state.r2_sweep.full_max(),
+                    ))
+                    .size(11.5)
+                    .color(pal.text),
+                );
+            } else {
+                let ls_err = controller_calibration.map_or(0.0, |c| c.ls.circularity_error_pct);
+                let rs_err = controller_calibration.map_or(0.0, |c| c.rs.circularity_error_pct);
+                let ls_en = controller_calibration.is_some_and(|c| c.ls.enabled);
+                let rs_en = controller_calibration.is_some_and(|c| c.rs.enabled);
+                let l2_min = controller_calibration.map_or(0, |c| c.l2.rest_min);
+                let l2_max = controller_calibration.map_or(255, |c| c.l2.full_max);
+                let r2_min = controller_calibration.map_or(0, |c| c.r2.rest_min);
+                let r2_max = controller_calibration.map_or(255, |c| c.r2.full_max);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Circularidad:"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("LS {ls_err:.1}%"))
+                            .size(11.5)
+                            .color(if ls_en {
+                                circularity_status_color(ls_err)
+                            } else {
+                                pal.disabled_text
+                            }),
+                    );
+                    ui.label(egui::RichText::new("·").size(11.5).color(pal.disabled_text));
+                    ui.label(
+                        egui::RichText::new(format!("RS {rs_err:.1}%"))
+                            .size(11.5)
+                            .color(if rs_en {
+                                circularity_status_color(rs_err)
+                            } else {
+                                pal.disabled_text
+                            }),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} L2 {l2_min}..{l2_max} · R2 {r2_min}..{r2_max}",
+                        tr(lang, "Gatillos:")
+                    ))
+                    .size(11.5)
+                    .color(pal.text),
+                );
+            }
+
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                let can_center = controller_snap.is_some() && !state.sweep_active;
+                if draw_compact_wpf_button(
+                    ui,
+                    tr(lang, "Calibrar centro (64 muestras)"),
+                    Vec2::new(140.0, 22.0),
+                    can_center,
+                )
+                .clicked()
+                {
+                    action = EditorAction::CalibrateStickCenter;
+                }
+
+                let sweep_lbl = if state.sweep_active {
+                    tr(lang, "Guardar barrido 360°")
+                } else {
+                    tr(lang, "Iniciar barrido 360°")
+                };
+                if draw_compact_wpf_button(
+                    ui,
+                    sweep_lbl,
+                    Vec2::new(126.0, 22.0),
+                    active_mac.is_some(),
+                )
+                .clicked()
+                {
+                    if !state.sweep_active {
+                        let l2_rest = controller_calibration
+                            .filter(|c| c.l2.enabled)
+                            .map_or_else(
+                                || controller_snap.map_or(0, |s| s.raw_l2.min(48)),
+                                |c| c.l2.rest_min,
+                            );
+                        let r2_rest = controller_calibration
+                            .filter(|c| c.r2.enabled)
+                            .map_or_else(
+                                || controller_snap.map_or(0, |s| s.raw_r2.min(48)),
+                                |c| c.r2.rest_min,
+                            );
+                        state.ls_sweep = StickSweepTracker::new(ls_cx, ls_cy);
+                        state.rs_sweep = StickSweepTracker::new(rs_cx, rs_cy);
+                        state.l2_sweep = TriggerSweepTracker::new(l2_rest);
+                        state.r2_sweep = TriggerSweepTracker::new(r2_rest);
+                        state.sweep_active = true;
+                    } else {
+                        state.sweep_active = false;
+                        if let Some(mac) = active_mac {
+                            let mut cal = controller_calibration.cloned().unwrap_or_default();
+                            if state.ls_sweep.sectors_covered() > 0 {
+                                cal.ls = state.ls_sweep.finalize();
+                            }
+                            if state.rs_sweep.sectors_covered() > 0 {
+                                cal.rs = state.rs_sweep.finalize();
+                            }
+                            if state.l2_sweep.full_max()
+                                > state.l2_sweep.rest_min().saturating_add(16)
+                            {
+                                cal.l2 = state.l2_sweep.finalize();
+                            }
+                            if state.r2_sweep.full_max()
+                                > state.r2_sweep.rest_min().saturating_add(16)
+                            {
+                                cal.r2 = state.r2_sweep.finalize();
+                            }
+                            action = EditorAction::SaveCalibration {
+                                mac: mac.to_string(),
+                                calibration: cal,
+                            };
+                        }
+                    }
+                }
+
+                if state.sweep_active
+                    && draw_compact_wpf_button(
+                        ui,
+                        tr(lang, "Cancelar"),
+                        Vec2::new(60.0, 22.0),
+                        true,
+                    )
+                    .clicked()
+                {
+                    state.sweep_active = false;
+                }
+
+                if draw_compact_wpf_button(
+                    ui,
+                    tr(lang, "Restablecer"),
+                    Vec2::new(72.0, 22.0),
+                    active_mac.is_some(),
+                )
+                .clicked()
+                    && let Some(mac) = active_mac
+                {
+                    state.sweep_active = false;
+                    state.debounce_override_draft = None;
+                    action = EditorAction::ResetCalibration {
+                        mac: mac.to_string(),
+                    };
+                }
+            });
+        },
+    );
+
+    action
+}
+
+/// Bloque B — Analizador en tiempo real de rebotes de retorno (Anti-Snapback) para LS y RS.
+fn draw_readings_snapback_group(
+    ui: &mut egui::Ui,
+    state: &mut ProfileEditorState,
+    lang: UiLang,
+) -> EditorAction {
+    let mut action = EditorAction::None;
+    let pal = UiPalette::from_ui(ui);
+
+    draw_editor_group_box(
+        ui,
+        tr(lang, "Analizador de Anti-Snapback (LS / RS)"),
+        240.0,
+        |ui| {
+            ui.label(
+                egui::RichText::new(tr(
+                    lang,
+                    "Inclina al tope y suelta rápido el stick para medir rebotes de retorno.",
+                ))
+                .size(11.0)
+                .color(pal.disabled_text),
+            );
+
+            if let Some(msg) = draw_snapback_stick_row(
+                ui,
+                "LS",
+                &state.snapback_ls,
+                &mut state.profile.ls_axis,
+                lang,
+            ) {
+                action = EditorAction::Status(msg);
+            }
+            if let Some(msg) = draw_snapback_stick_row(
+                ui,
+                "RS",
+                &state.snapback_rs,
+                &mut state.profile.rs_axis,
+                lang,
+            ) && matches!(action, EditorAction::None)
+            {
+                action = EditorAction::Status(msg);
+            }
+
+            ui.horizontal(|ui| {
+                if draw_compact_wpf_button(ui, tr(lang, "Reiniciar"), Vec2::new(66.0, 20.0), true)
+                    .clicked()
+                {
+                    state.snapback_ls.reset();
+                    state.snapback_rs.reset();
+                }
+            });
+        },
+    );
+
+    action
+}
+
+fn draw_snapback_stick_row(
+    ui: &mut egui::Ui,
+    stick_label: &str,
+    analyzer: &SnapbackAnalyzer,
+    axis_cfg: &mut StickAxisConfig,
+    lang: UiLang,
+) -> Option<String> {
+    let pal = UiPalette::from_ui(ui);
+    let rebounds = analyzer.detected_rebounds();
+    let max_delta = analyzer.max_rebound_delta();
+    let suggested = analyzer.suggested_config();
+    let mut applied_msg = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+        ui.label(
+            egui::RichText::new(format!("{stick_label}:"))
+                .size(11.5)
+                .strong()
+                .color(pal.text),
+        );
+        ui.label(
+            egui::RichText::new(format!("{} {rebounds}", tr(lang, "Rebotes:")))
+                .size(11.5)
+                .color(if rebounds > 0 { BAT_RED } else { pal.text }),
+        );
+        ui.label(
+            egui::RichText::new(format!("{} {max_delta:.0}", tr(lang, "Δ máx:")))
+                .size(11.5)
+                .color(pal.text),
+        );
+        if let Some((delta, timeout)) = suggested {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {delta:.0} u / {timeout} ms",
+                    tr(lang, "Sugerido:")
+                ))
+                .size(11.5)
+                .color(ACCENT_CYAN),
+            );
+            if draw_compact_wpf_button(
+                ui,
+                tr(lang, "Aplicar al perfil"),
+                Vec2::new(96.0, 20.0),
+                true,
+            )
+            .clicked()
+            {
+                axis_cfg.anti_snapback = true;
+                axis_cfg.anti_snapback_delta = delta;
+                axis_cfg.anti_snapback_timeout_ms = timeout;
+                applied_msg = Some(if lang == UiLang::En {
+                    format!(
+                        "Anti-Snapback {stick_label} applied to profile (Δ {delta:.0}, {timeout} ms)."
+                    )
+                } else {
+                    format!(
+                        "Anti-Snapback {stick_label} aplicado al perfil (Δ {delta:.0}, {timeout} ms)."
+                    )
+                });
+            }
+        }
+    });
+
+    applied_msg
+}
+
+/// Bloque C — Cuadrícula de prueba digital de los 18 botones, detector de rebotes `< 35 ms` y debounce por MAC.
+fn draw_readings_button_tester_group(
+    ui: &mut egui::Ui,
+    state: &mut ProfileEditorState,
+    controller_snap: Option<&ControllerSnapshot>,
+    controller_calibration: Option<&ControllerCalibration>,
+    active_mac: Option<&str>,
+    lang: UiLang,
+) -> EditorAction {
+    let mut action = EditorAction::None;
+    let pal = UiPalette::from_ui(ui);
+
+    draw_editor_group_box(
+        ui,
+        tr(lang, "Tester Digital y Debounce Individual"),
+        240.0,
+        |ui| {
+            let mask = controller_snap.map_or(0, |s| s.buttons_mask);
+            let tile_w = ((ui.available_width() - 5.0 * 4.0) / 6.0).clamp(44.0, 74.0);
+            let profile_db_ms = state.profile.button_debounce_ms;
+
+            // Cuadrícula compacta 6×3 con los 18 botones digitales (Triángulo △ primero).
+            for row in TESTER_BUTTONS.chunks(6) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for &(btn, short_lbl, full_es) in row {
+                        let pressed = is_button_pressed_in_mask(mask, btn);
+                        let presses = state.bounce_tracker.press_count(btn);
+                        let bounces = state.bounce_tracker.bounce_count(btn);
+                        let saved_ov = controller_calibration
+                            .and_then(|c| c.button_debounce_override(btn));
+                        let vis = ButtonTileVisual {
+                            pressed,
+                            selected: state.selected_debounce_btn == btn,
+                            presses,
+                            bounces,
+                            has_override: saved_ov.is_some(),
+                        };
+
+                        let resp = draw_button_tester_tile(ui, short_lbl, tile_w, vis);
+                        let mut tip = format!(
+                            "{}\n{} {presses}",
+                            tr(lang, full_es),
+                            tr(lang, "Pulsaciones:")
+                        );
+                        if bounces > 0 {
+                            tip.push_str(&format!(
+                                "\n{} {bounces}",
+                                tr(lang, "Rebotes (< 35 ms):")
+                            ));
+                            if let Some(min_ms) = state.bounce_tracker.shortest_bounce_ms(btn) {
+                                tip.push_str(&format!(" · {} {min_ms} ms", tr(lang, "Mín:")));
+                            }
+                            if let Some(sug_ms) = state.bounce_tracker.suggested_debounce_ms(btn) {
+                                tip.push_str(&format!(" · {} {sug_ms} ms", tr(lang, "Sugerido:")));
+                            }
+                        } else {
+                            tip.push_str(&format!("\n{}", tr(lang, "Sin rebotes (< 35 ms)")));
+                        }
+                        tip.push_str(&format!(
+                            "\n{} {}",
+                            tr(lang, "Guardado (MAC):"),
+                            format_debounce_override_summary(saved_ov, profile_db_ms, lang)
+                        ));
+
+                        if resp.on_hover_text(tip).clicked() {
+                            state.selected_debounce_btn = btn;
+                            state.debounce_override_draft = saved_ov;
+                        }
+                    }
+                });
+            }
+
+            // Alerta roja resumida si cualquier botón presenta rebotes < 35 ms.
+            let mut bouncing_items = Vec::new();
+            for &(btn, _, full_es) in &TESTER_BUTTONS {
+                let b = state.bounce_tracker.bounce_count(btn);
+                if b > 0 {
+                    bouncing_items.push(format!("{} ({b})", tr(lang, full_es)));
+                }
+            }
+            if !bouncing_items.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {}",
+                        tr(lang, "Alerta de rebote (< 35 ms):"),
+                        bouncing_items.join(", ")
+                    ))
+                    .size(11.0)
+                    .strong()
+                    .color(BAT_RED),
+                );
+            }
+
+            ui.add_space(2.0);
+            draw_dark_separator(ui);
+            ui.add_space(2.0);
+
+            // Selector de botón objetivo (por defecto Triángulo △) + Reiniciar contador.
+            let prev_btn = state.selected_debounce_btn;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(egui::RichText::new(tr(lang, "Botón:")).size(11.5).color(pal.text));
+                egui::ComboBox::from_id_salt("readings_debounce_btn_combo")
+                    .width(136.0)
+                    .selected_text(tester_button_label(state.selected_debounce_btn, lang))
+                    .show_ui(ui, |ui| {
+                        for &(btn, _, full_es) in &TESTER_BUTTONS {
+                            ui.selectable_value(
+                                &mut state.selected_debounce_btn,
+                                btn,
+                                tr(lang, full_es),
+                            );
+                        }
+                    });
+                if draw_compact_wpf_button(ui, tr(lang, "Reiniciar"), Vec2::new(66.0, 20.0), true)
+                    .clicked()
+                {
+                    state.bounce_tracker.reset();
+                }
+            });
+            if state.selected_debounce_btn != prev_btn {
+                state.debounce_override_draft = controller_calibration
+                    .and_then(|c| c.button_debounce_override(state.selected_debounce_btn));
+            }
+
+            // Estadísticas de pulsaciones, rebotes y sugerencia para el botón seleccionado.
+            let sel_btn = state.selected_debounce_btn;
+            let sel_presses = state.bounce_tracker.press_count(sel_btn);
+            let sel_bounces = state.bounce_tracker.bounce_count(sel_btn);
+            let sel_shortest = state.bounce_tracker.shortest_bounce_ms(sel_btn);
+            let sel_suggested = state.bounce_tracker.suggested_debounce_ms(sel_btn);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                ui.label(
+                    egui::RichText::new(format!("{} {sel_presses}", tr(lang, "Pulsaciones:")))
+                        .size(11.5)
+                        .color(pal.text),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {sel_bounces}",
+                        tr(lang, "Rebotes (< 35 ms):")
+                    ))
+                    .size(11.5)
+                    .color(if sel_bounces > 0 { BAT_RED } else { pal.text }),
+                );
+                if let Some(min_ms) = sel_shortest {
+                    ui.label(
+                        egui::RichText::new(format!("{} {min_ms} ms", tr(lang, "Mín:")))
+                            .size(11.5)
+                            .color(BAT_RED),
+                    );
+                }
+                if let Some(sug_ms) = sel_suggested {
+                    ui.label(
+                        egui::RichText::new(format!("{} {sug_ms} ms", tr(lang, "Sugerido:")))
+                            .size(11.5)
+                            .color(ACCENT_CYAN),
+                    );
+                    if draw_compact_wpf_button(
+                        ui,
+                        tr(lang, "Usar sugerido"),
+                        Vec2::new(82.0, 20.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        state.debounce_override_draft =
+                            Some(sug_ms.clamp(1, MAX_BUTTON_DEBOUNCE_OVERRIDE_MS));
+                    }
+                }
+            });
+
+            // Control de debounce individual (Perfil global / 0 ms instantáneo / 1..=200 ms) + Guardar (MAC).
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(
+                    egui::RichText::new(tr(lang, "Debounce:"))
+                        .size(11.5)
+                        .color(pal.text),
+                );
+
+                let prev_mode = DebounceOverrideMode::from_draft(state.debounce_override_draft);
+                let mut mode = prev_mode;
+                egui::ComboBox::from_id_salt("readings_debounce_mode_combo")
+                    .width(136.0)
+                    .selected_text(tr(lang, mode.label_es()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut mode,
+                            DebounceOverrideMode::GlobalProfile,
+                            tr(lang, DebounceOverrideMode::GlobalProfile.label_es()),
+                        );
+                        ui.selectable_value(
+                            &mut mode,
+                            DebounceOverrideMode::InstantZero,
+                            tr(lang, DebounceOverrideMode::InstantZero.label_es()),
+                        );
+                        ui.selectable_value(
+                            &mut mode,
+                            DebounceOverrideMode::CustomMs,
+                            tr(lang, DebounceOverrideMode::CustomMs.label_es()),
+                        );
+                    });
+                if mode != prev_mode {
+                    state.debounce_override_draft = match mode {
+                        DebounceOverrideMode::GlobalProfile => None,
+                        DebounceOverrideMode::InstantZero => Some(0),
+                        DebounceOverrideMode::CustomMs => Some(
+                            sel_suggested
+                                .unwrap_or(20)
+                                .clamp(1, MAX_BUTTON_DEBOUNCE_OVERRIDE_MS),
+                        ),
+                    };
+                }
+
+                if let Some(ms) = state.debounce_override_draft
+                    && ms >= 1
+                {
+                    let mut ms_i16 = ms.clamp(1, MAX_BUTTON_DEBOUNCE_OVERRIDE_MS) as i16;
+                    if wpf_i16_updown(
+                        ui,
+                        ("readings_debounce_ms", sel_btn.index()),
+                        &mut ms_i16,
+                        1,
+                        MAX_BUTTON_DEBOUNCE_OVERRIDE_MS as i16,
+                        1,
+                        60.0,
+                        true,
+                    ) {
+                        state.debounce_override_draft = Some(
+                            ms_i16.clamp(1, MAX_BUTTON_DEBOUNCE_OVERRIDE_MS as i16) as u16,
+                        );
+                    }
+                    ui.label(egui::RichText::new("ms").size(11.5).color(pal.text));
+                }
+
+                if draw_compact_wpf_button(
+                    ui,
+                    tr(lang, "Guardar debounce (MAC)"),
+                    Vec2::new(136.0, 22.0),
+                    active_mac.is_some(),
+                )
+                .clicked()
+                    && let Some(mac) = active_mac
+                {
+                    let mut cal = controller_calibration.cloned().unwrap_or_default();
+                    cal.set_button_debounce_override(
+                        sel_btn,
+                        state
+                            .debounce_override_draft
+                            .map(|v| v.min(MAX_BUTTON_DEBOUNCE_OVERRIDE_MS)),
+                    );
+                    action = EditorAction::SaveCalibration {
+                        mac: mac.to_string(),
+                        calibration: cal,
+                    };
+                }
+            });
+
+            let saved_ov = controller_calibration.and_then(|c| c.button_debounce_override(sel_btn));
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {}",
+                    tr(lang, "Guardado (MAC):"),
+                    format_debounce_override_summary(saved_ov, profile_db_ms, lang)
+                ))
+                .size(11.0)
+                .color(pal.disabled_text),
+            );
+        },
+    );
+
+    action
+}
+
+/// Dibuja una celda interactiva del tester digital: cian `#0891B2` al pulsar y borde rojo si registró rebotes.
+fn draw_button_tester_tile(
+    ui: &mut egui::Ui,
+    short_label: &str,
+    tile_w: f32,
+    vis: ButtonTileVisual,
+) -> egui::Response {
+    let pal = UiPalette::from_ui(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, 26.0), egui::Sense::click());
+    let fill = if vis.pressed {
+        ACCENT_CYAN
+    } else if vis.bounces > 0 {
+        if pal.dark {
+            Color32::from_rgb(0x3B, 0x16, 0x1A)
+        } else {
+            Color32::from_rgb(0xFD, 0xE8, 0xE8)
+        }
+    } else if vis.selected || resp.hovered() {
+        pal.secondary_hover
+    } else {
+        pal.input_bg
+    };
+    let border_stroke = if vis.bounces > 0 {
+        Stroke::new(1.5, BAT_RED)
+    } else if vis.selected {
+        Stroke::new(1.5, ACCENT_CYAN)
+    } else if vis.pressed {
+        Stroke::new(1.0, Color32::WHITE)
+    } else if resp.hovered() {
+        Stroke::new(1.0, ACCENT_CYAN)
+    } else {
+        Stroke::new(1.0, pal.border)
+    };
+    let text_col = if vis.pressed { Color32::WHITE } else { pal.text };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(2), fill);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        border_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let main_galley = p.layout_no_wrap(
+        short_label.to_string(),
+        egui::FontId::proportional(11.5),
+        text_col,
+    );
+    let main_pos = if vis.presses > 0 {
+        Pos2::new(
+            (rect.left() + 5.0).min(rect.center().x - main_galley.size().x * 0.5),
+            rect.center().y - main_galley.size().y * 0.5,
+        )
+    } else {
+        Pos2::new(
+            rect.center().x - main_galley.size().x * 0.5,
+            rect.center().y - main_galley.size().y * 0.5,
+        )
+    };
+    p.galley(main_pos, main_galley, text_col);
+
+    if vis.presses > 0 {
+        let count_str = if vis.presses > 999 {
+            "999+".to_string()
+        } else {
+            vis.presses.to_string()
+        };
+        let count_col = if vis.pressed {
+            Color32::WHITE
+        } else if vis.bounces > 0 {
+            BAT_RED
+        } else {
+            pal.disabled_text
+        };
+        let count_galley = p.layout_no_wrap(count_str, egui::FontId::proportional(9.5), count_col);
+        p.galley(
+            Pos2::new(
+                rect.right() - count_galley.size().x - 3.5,
+                rect.bottom() - count_galley.size().y - 2.0,
+            ),
+            count_galley,
+            count_col,
+        );
+    }
+
+    if vis.bounces > 0 {
+        p.circle_filled(Pos2::new(rect.right() - 4.5, rect.top() + 4.5), 2.6, BAT_RED);
+    }
+    if vis.has_override {
+        let ov_col = if vis.pressed {
+            Color32::WHITE
+        } else {
+            ACCENT_CYAN
+        };
+        p.circle_filled(Pos2::new(rect.left() + 4.5, rect.top() + 4.5), 2.0, ov_col);
+    }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn draw_readings_pair_row(ui: &mut egui::Ui, l1: &str, v1: i32, l2: &str, v2: i32) {
@@ -2867,6 +3885,55 @@ fn draw_trigger_axis_group(
         draw_axis_kv_row(ui, label_w, "Hair Trigger:", |ui| {
             ui.checkbox(&mut cfg.hair_trigger, "Hair Trigger (disparo inmediato)");
         });
+        draw_axis_kv_row(ui, label_w, "Rapid Trigger:", |ui| {
+            ui.checkbox(&mut cfg.rapid_trigger, tr(lang, "Rapid Trigger dinámico"))
+                .on_hover_text(tr(
+                    lang,
+                    "Activa y libera el gatillo de forma instantánea según el desplazamiento relativo (más rápido que Hair Trigger fijo).",
+                ));
+        });
+        if cfg.rapid_trigger {
+            draw_axis_kv_row(ui, label_w, tr(lang, "Activar (Δ)"), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mut press_i16 =
+                        i16::from(cfg.rapid_trigger_press_sensitivity.clamp(1, 120));
+                    if wpf_i16_updown(
+                        ui,
+                        (id_prefix, "rt_press"),
+                        &mut press_i16,
+                        1,
+                        120,
+                        1,
+                        84.0,
+                        true,
+                    ) {
+                        cfg.rapid_trigger_press_sensitivity = press_i16.clamp(1, 120) as u8;
+                    }
+                    ui.label(egui::RichText::new("units").size(10.5).color(pal.text));
+                });
+            });
+            draw_axis_kv_row(ui, label_w, tr(lang, "Soltar (Δ)"), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mut release_i16 =
+                        i16::from(cfg.rapid_trigger_release_sensitivity.clamp(1, 120));
+                    if wpf_i16_updown(
+                        ui,
+                        (id_prefix, "rt_release"),
+                        &mut release_i16,
+                        1,
+                        120,
+                        1,
+                        84.0,
+                        true,
+                    ) {
+                        cfg.rapid_trigger_release_sensitivity = release_i16.clamp(1, 120) as u8;
+                    }
+                    ui.label(egui::RichText::new("units").size(10.5).color(pal.text));
+                });
+            });
+        }
     });
 }
 
@@ -4103,17 +5170,20 @@ fn render_gyro_mouse_subpanel(
 // COLUMNA DERECHA — 5: OTRO (`wpf_05`)
 // ================================================================================================
 
-fn bt_poll_rate_label(rate: u8) -> &'static str {
+const BT_POLL_RATE_OPTIONS: [u8; 8] = [0, 1, 2, 3, 4, 5, 8, 10];
+
+/// Devuelve la etiqueta localizada de tasa de sondeo Bluetooth DS4 (`0` = sin retardo, máx. ~1000 Hz).
+fn bt_poll_rate_label(rate: u8, lang: UiLang) -> &'static str {
     match rate {
-        0 => "Máx. (1 ms)",
-        1 => "1000 Hz (1 ms)",
-        2 => "500 Hz (2 ms)",
-        3 => "333 Hz (3 ms)",
-        4 => "250 Hz (4 ms)",
-        5 => "200 Hz (5 ms)",
-        8 => "125 Hz (8 ms)",
-        10 => "100 Hz (10 ms)",
-        _ => "Personalizado",
+        0 => tr(lang, "0 ms (Máx. ~1000 Hz)"),
+        1 => "1 ms (1000 Hz)",
+        2 => "2 ms (500 Hz)",
+        3 => "3 ms (333 Hz)",
+        4 => "4 ms (250 Hz)",
+        5 => "5 ms (200 Hz)",
+        8 => "8 ms (125 Hz)",
+        10 => "10 ms (100 Hz)",
+        _ => tr(lang, "Personalizado"),
     }
 }
 
@@ -4578,19 +5648,23 @@ fn render_other_right_tab(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
-                            egui::RichText::new("Tasa de sondeo BT DS4:")
+                            egui::RichText::new(tr(lang, "Tasa de sondeo BT DS4:"))
                                 .size(12.0)
                                 .color(pal.text),
-                        );
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "Intervalo de sondeo Bluetooth del DS4: 0 ms solicita el máximo rendimiento (~1000 Hz, byte de intervalo 0xC0).",
+                        ));
                         egui::ComboBox::from_id_salt("other_bt_poll_combo")
-                            .width(150.0)
-                            .selected_text(bt_poll_rate_label(state.profile.bt_poll_rate))
+                            .width(168.0)
+                            .selected_text(bt_poll_rate_label(state.profile.bt_poll_rate, lang))
                             .show_ui(ui, |ui| {
-                                for rate in [0u8, 1, 2, 3, 4, 5, 8, 10] {
+                                for rate in BT_POLL_RATE_OPTIONS {
                                     ui.selectable_value(
                                         &mut state.profile.bt_poll_rate,
                                         rate,
-                                        bt_poll_rate_label(rate),
+                                        bt_poll_rate_label(rate, lang),
                                     );
                                 }
                             });
@@ -5384,6 +6458,7 @@ mod tests {
                         &mut state,
                         &profiles,
                         snap_opt,
+                        None,
                         std::ptr::null_mut(),
                         UiLang::Es,
                     );
@@ -5409,6 +6484,7 @@ mod tests {
                     &mut state,
                     &profiles,
                     Some(&snap),
+                    None,
                     std::ptr::null_mut(),
                     UiLang::En,
                 );
@@ -5525,6 +6601,7 @@ mod tests {
                 &mut state,
                 &profiles,
                 Some(&snap),
+                None,
                 std::ptr::null_mut(),
                 UiLang::Es,
             );
@@ -5544,6 +6621,7 @@ mod tests {
                 &mut state,
                 &profiles,
                 Some(&snap),
+                None,
                 std::ptr::null_mut(),
                 UiLang::Es,
             );
@@ -5553,5 +6631,195 @@ mod tests {
         });
         out2.textures_delta.clear();
         assert!(cleared);
+    }
+
+    #[test]
+    fn bt_poll_rate_zero_is_supported_in_labels_options_and_editor_state() {
+        assert_eq!(BT_POLL_RATE_OPTIONS[0], 0);
+        assert!(BT_POLL_RATE_OPTIONS.contains(&1));
+        assert!(BT_POLL_RATE_OPTIONS.contains(&2));
+        assert!(BT_POLL_RATE_OPTIONS.contains(&4));
+
+        assert_eq!(bt_poll_rate_label(0, UiLang::Es), "0 ms (Máx. ~1000 Hz)");
+        assert_eq!(bt_poll_rate_label(0, UiLang::En), "0 ms (Max ~1000 Hz)");
+        assert_eq!(bt_poll_rate_label(1, UiLang::Es), "1 ms (1000 Hz)");
+        assert_eq!(bt_poll_rate_label(2, UiLang::Es), "2 ms (500 Hz)");
+        assert_eq!(bt_poll_rate_label(4, UiLang::Es), "4 ms (250 Hz)");
+        assert_eq!(bt_poll_rate_label(99, UiLang::Es), "Personalizado");
+        assert_eq!(bt_poll_rate_label(99, UiLang::En), "Custom");
+
+        let mut prof = ProfileConfig::default_ds4_native();
+        prof.bt_poll_rate = 0;
+        let mut state = ProfileEditorState::new(prof);
+        assert_eq!(
+            state.profile.bt_poll_rate, 0,
+            "ProfileEditorState::new debe preservar bt_poll_rate = 0"
+        );
+        state.right_tab = EditorRightTab::Other;
+
+        let profiles = vec![state.profile.clone()];
+        let snap = sample_controller_snapshot();
+        let ctx = egui::Context::default();
+        for lang in [UiLang::Es, UiLang::En] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let act = render_profile_editor_1to1(
+                    ui,
+                    &mut state,
+                    &profiles,
+                    Some(&snap),
+                    None,
+                    std::ptr::null_mut(),
+                    lang,
+                );
+                assert!(matches!(act, EditorAction::None));
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.profile.bt_poll_rate, 0);
+    }
+
+    #[test]
+    fn controller_readings_calibration_tester_and_rapid_trigger_render_headless() {
+        use apexpad_core::calibration::{StickCalibration, TriggerCalibration};
+        use apexpad_core::ipc::button_mask_bit;
+
+        let mut prof = ProfileConfig::default_ds4_native();
+        prof.l2_axis.rapid_trigger = true;
+        prof.l2_axis.rapid_trigger_press_sensitivity = 10;
+        prof.l2_axis.rapid_trigger_release_sensitivity = 6;
+        prof.r2_axis.rapid_trigger = true;
+        prof.r2_axis.rapid_trigger_press_sensitivity = 12;
+        prof.r2_axis.rapid_trigger_release_sensitivity = 5;
+
+        let mut state = ProfileEditorState::new(prof);
+        assert_eq!(state.selected_debounce_btn, GamepadButton::Triangle);
+        state.left_tab = EditorLeftTab::ControllerReadings;
+        state.right_tab = EditorRightTab::AxisConfig;
+
+        let mut cal = ControllerCalibration {
+            ls: StickCalibration {
+                enabled: true,
+                center_x: 130.5,
+                center_y: 126.0,
+                min_x: 4,
+                max_x: 251,
+                min_y: 6,
+                max_y: 250,
+                circularity_error_pct: 6.4,
+            },
+            rs: StickCalibration {
+                enabled: true,
+                center_x: 127.0,
+                center_y: 129.5,
+                min_x: 2,
+                max_x: 253,
+                min_y: 3,
+                max_y: 252,
+                circularity_error_pct: 9.2,
+            },
+            l2: TriggerCalibration {
+                enabled: true,
+                rest_min: 2,
+                full_max: 248,
+            },
+            r2: TriggerCalibration {
+                enabled: true,
+                rest_min: 0,
+                full_max: 252,
+            },
+            button_debounce_overrides: Default::default(),
+        };
+        cal.set_button_debounce_override(GamepadButton::Triangle, Some(22));
+        cal.set_button_debounce_override(GamepadButton::Cross, Some(0));
+
+        let profiles = vec![state.profile.clone()];
+        let mut snap = sample_controller_snapshot();
+        snap.buttons_mask = button_mask_bit(GamepadButton::Triangle);
+
+        let ctx = egui::Context::default();
+        for lang in [UiLang::Es, UiLang::En] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let act = render_profile_editor_1to1(
+                    ui,
+                    &mut state,
+                    &profiles,
+                    Some(&snap),
+                    Some(&cal),
+                    std::ptr::null_mut(),
+                    lang,
+                );
+                assert!(matches!(act, EditorAction::None));
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.last_cal_mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(state.debounce_override_draft, Some(22));
+
+        // Simular barrido 360° activo + rebote en Triángulo + snapback en LS para cubrir todas las ramas UI.
+        state.sweep_active = true;
+        state.ls_sweep = StickSweepTracker::new(cal.ls.center_x, cal.ls.center_y);
+        state.rs_sweep = StickSweepTracker::new(cal.rs.center_x, cal.rs.center_y);
+        state.l2_sweep = TriggerSweepTracker::new(cal.l2.rest_min);
+        state.r2_sweep = TriggerSweepTracker::new(cal.r2.rest_min);
+
+        let tri_bit = button_mask_bit(GamepadButton::Triangle);
+        state.bounce_tracker.record_mask(tri_bit, 100);
+        state.bounce_tracker.record_mask(0, 110);
+        state.bounce_tracker.record_mask(tri_bit, 122);
+        assert!(state.bounce_tracker.bounce_count(GamepadButton::Triangle) >= 1);
+
+        state.snapback_ls.record(250, 128, 200);
+        state.snapback_ls.record(100, 128, 230);
+        state.snapback_ls.record(128, 128, 260);
+        assert!(state.snapback_ls.suggested_config().is_some());
+
+        snap.raw_lx = 240;
+        snap.raw_ly = 128;
+        snap.raw_rx = 20;
+        snap.raw_ry = 128;
+        snap.raw_l2 = 245;
+        snap.raw_r2 = 230;
+        for lang in [UiLang::Es, UiLang::En] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let act = render_profile_editor_1to1(
+                    ui,
+                    &mut state,
+                    &profiles,
+                    Some(&snap),
+                    Some(&cal),
+                    std::ptr::null_mut(),
+                    lang,
+                );
+                assert!(matches!(act, EditorAction::None));
+            });
+            out.textures_delta.clear();
+        }
+        assert!(state.ls_sweep.sectors_covered() >= 1);
+        assert!(state.rs_sweep.sectors_covered() >= 1);
+        assert_eq!(state.l2_sweep.full_max(), 245);
+        assert_eq!(state.r2_sweep.full_max(), 230);
+
+        // Render desconectado limpia last_cal_mac y desactiva barrido sin panic.
+        for lang in [UiLang::Es, UiLang::En] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let act = render_profile_editor_1to1(
+                    ui,
+                    &mut state,
+                    &profiles,
+                    None,
+                    None,
+                    std::ptr::null_mut(),
+                    lang,
+                );
+                assert!(matches!(act, EditorAction::None));
+            });
+            out.textures_delta.clear();
+        }
+        assert!(state.last_cal_mac.is_empty());
+        assert!(!state.sweep_active);
+        assert!(state.profile.l2_axis.rapid_trigger);
+        assert_eq!(state.profile.l2_axis.rapid_trigger_press_sensitivity, 10);
+        assert_eq!(state.profile.l2_axis.rapid_trigger_release_sensitivity, 6);
+        assert!(state.profile.r2_axis.rapid_trigger);
     }
 }

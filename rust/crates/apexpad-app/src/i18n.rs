@@ -121,6 +121,12 @@ pub fn tr(lang: UiLang, es: &'static str) -> &'static str {
         "Motor fuerte:" => "Heavy Motor:",
         "Motor suave:" => "Light Motor:",
         "Personalizada" => "Custom",
+        "Personalizado" => "Custom",
+        "Tasa de sondeo BT DS4:" => "DS4 BT Poll Rate:",
+        "0 ms (Máx. ~1000 Hz)" => "0 ms (Max ~1000 Hz)",
+        "Intervalo de sondeo Bluetooth del DS4: 0 ms solicita el máximo rendimiento (~1000 Hz, byte de intervalo 0xC0)." => {
+            "DS4 Bluetooth polling interval: 0 ms requests maximum rate (~1000 Hz, interval byte 0xC0)."
+        }
         "Lineal" => "Linear",
         "Calibrar giroscopio" => "Calibrate Gyro",
         "Iniciar programa con perfil" => "Launch Program with Profile",
@@ -134,6 +140,66 @@ pub fn tr(lang: UiLang, es: &'static str) -> &'static str {
         "Rotación" => "Rotation",
         "Seleccionar botón virtual de destino:" => "Select target virtual button:",
         "Desconectar mando Bluetooth" => "Disconnect Bluetooth Controller",
+
+        // Rapid Trigger (Config. de ejes -> L2 / R2)
+        "Rapid Trigger dinámico" => "Dynamic Rapid Trigger",
+        "Activa y libera el gatillo de forma instantánea según el desplazamiento relativo (más rápido que Hair Trigger fijo)." => {
+            "Instantly actuates and releases the trigger based on relative travel (faster than fixed Hair Trigger)."
+        }
+        "Activar (Δ)" => "Actuate (Δ)",
+        "Soltar (Δ)" => "Release (Δ)",
+
+        // Calibración por MAC, Anti-Snapback y Tester Digital (Controller Readings)
+        "Calibración por MAC (LS/RS + L2/R2)" => "Per-MAC Calibration (LS/RS + L2/R2)",
+        "Sin mando conectado — conecta un mando para calibrar por MAC." => {
+            "No controller connected — connect a controller to calibrate by MAC."
+        }
+        "MAC no disponible para este mando." => "MAC address unavailable for this controller.",
+        "Calibración activa" => "Calibration active",
+        "Sin calibrar" => "Uncalibrated",
+        "Centros:" => "Centers:",
+        "Circularidad:" => "Circularity:",
+        "Gatillos:" => "Triggers:",
+        "Sectores 360°:" => "360° Sectors:",
+        "Gira ambos sticks 360° al tope y pulsa L2/R2 a fondo, luego guarda." => {
+            "Rotate both sticks 360° to the edge and fully pull L2/R2, then save."
+        }
+        "Calibrar centro (64 muestras)" => "Calibrate Center (64 samples)",
+        "Iniciar barrido 360°" => "Start 360° Sweep",
+        "Guardar barrido 360°" => "Save 360° Sweep",
+        "Restablecer" => "Reset",
+        "Analizador de Anti-Snapback (LS / RS)" => "Anti-Snapback Analyzer (LS / RS)",
+        "Inclina al tope y suelta rápido el stick para medir rebotes de retorno." => {
+            "Push to the edge and flick-release the stick to measure return rebounds."
+        }
+        "Rebotes:" => "Rebounds:",
+        "Δ máx:" => "Max Δ:",
+        "Sugerido:" => "Suggested:",
+        "Aplicar al perfil" => "Apply to Profile",
+        "Reiniciar" => "Reset",
+        "Tester Digital y Debounce Individual" => "Digital Tester & Per-Button Debounce",
+        "Alerta de rebote (< 35 ms):" => "Bounce alert (< 35 ms):",
+        "Botón:" => "Button:",
+        "Pulsaciones:" => "Presses:",
+        "Rebotes (< 35 ms):" => "Bounces (< 35 ms):",
+        "Mín:" => "Min:",
+        "Sin rebotes (< 35 ms)" => "No bounces (< 35 ms)",
+        "Debounce:" => "Debounce:",
+        "Perfil global" => "Global Profile",
+        "0 ms instantáneo" => "0 ms Instant",
+        "Personalizado (ms)" => "Custom (ms)",
+        "Usar sugerido" => "Use Suggested",
+        "Guardar debounce (MAC)" => "Save Debounce (MAC)",
+        "Guardado (MAC):" => "Saved (MAC):",
+        "△ Triángulo" => "△ Triangle",
+        "○ Círculo" => "○ Circle",
+        "✕ Cruz" => "✕ Cross",
+        "□ Cuadrado" => "□ Square",
+        "↑ Cruceta Arriba" => "↑ D-Pad Up",
+        "↓ Cruceta Abajo" => "↓ D-Pad Down",
+        "← Cruceta Izquierda" => "← D-Pad Left",
+        "→ Cruceta Derecha" => "→ D-Pad Right",
+        "Click táctil" => "Touch Click",
 
         // Pestaña Opciones (8 GroupBox y controles)
         "General y comportamiento" => "General & Behavior",
@@ -168,13 +234,34 @@ pub fn tr(lang: UiLang, es: &'static str) -> &'static str {
         "1: Monitor principal" => "1: Primary Monitor",
 
         "Actualizaciones" => "Updates",
+        "Modo Offline (cero red / sin actualizaciones)" => {
+            "Offline Mode (zero network / no updates)"
+        }
+        "Bloquea toda conexión de red saliente (WinHTTP / GitHub Releases) para operar 100 % sin conexión." => {
+            "Blocks all outbound network connections (WinHTTP / GitHub Releases) to operate 100% offline."
+        }
         "Buscar actualizaciones de ApexPad al iniciar" => "Check for ApexPad Updates at Startup",
+        "Comprueba automáticamente la última versión en GitHub Releases al iniciar el motor" => {
+            "Automatically checks for the latest version on GitHub Releases when the engine starts"
+        }
+        "Deshabilitado por Modo Offline (desactiva Modo Offline para comprobar actualizaciones)." => {
+            "Disabled by Offline Mode (turn off Offline Mode to check for updates)."
+        }
+        "Consulta en vivo la última versión disponible en GitHub Releases" => {
+            "Checks live for the latest available version on GitHub Releases"
+        }
         "Comprobar cada" => "Check Every",
         "Horas" => "Hours",
         "Días" => "Days",
 
         "Dispositivos y sistema" => "Devices & System",
         "Prioridad del proceso:" => "Process Priority:",
+        "Modo Competitivo (MMCSS Games + cero I/O en juego)" => {
+            "Competitive Mode (MMCSS Games + zero I/O in-game)"
+        }
+        "Activa la prioridad MMCSS \"Games\" + hilo TIME_CRITICAL y omite escrituras de registro en disco durante la partida para minimizar jitter." => {
+            "Enables MMCSS \"Games\" priority + TIME_CRITICAL thread scheduling and skips disk log writes during gameplay to minimize jitter."
+        }
         "Por encima de normal" => "Above Normal",
         "Alta" => "High",
         "Opciones de dispositivo" => "Device Options",
@@ -339,5 +426,77 @@ mod tests {
         // Clave desconocida debe devolver el literal original sin alterar.
         assert_eq!(tr(UiLang::En, "Etiqueta personalizada"), "Etiqueta personalizada");
         assert_eq!(tr(UiLang::Es, "Etiqueta personalizada"), "Etiqueta personalizada");
+    }
+
+    #[test]
+    fn tr_translates_offline_competitive_and_bt_poll_rate_labels() {
+        let samples = [
+            (
+                "Modo Offline (cero red / sin actualizaciones)",
+                "Offline Mode (zero network / no updates)",
+            ),
+            (
+                "Modo Competitivo (MMCSS Games + cero I/O en juego)",
+                "Competitive Mode (MMCSS Games + zero I/O in-game)",
+            ),
+            ("0 ms (Máx. ~1000 Hz)", "0 ms (Max ~1000 Hz)"),
+            ("Tasa de sondeo BT DS4:", "DS4 BT Poll Rate:"),
+            ("Personalizado", "Custom"),
+            (
+                "Deshabilitado por Modo Offline (desactiva Modo Offline para comprobar actualizaciones).",
+                "Disabled by Offline Mode (turn off Offline Mode to check for updates).",
+            ),
+        ];
+
+        for (es, expected_en) in samples {
+            assert_eq!(tr(UiLang::Es, es), es);
+            assert_eq!(tr(UiLang::En, es), expected_en);
+        }
+    }
+
+    #[test]
+    fn tr_translates_rapid_trigger_calibration_and_tester_labels() {
+        let samples = [
+            ("Rapid Trigger dinámico", "Dynamic Rapid Trigger"),
+            ("Activar (Δ)", "Actuate (Δ)"),
+            ("Soltar (Δ)", "Release (Δ)"),
+            (
+                "Calibración por MAC (LS/RS + L2/R2)",
+                "Per-MAC Calibration (LS/RS + L2/R2)",
+            ),
+            ("Calibración activa", "Calibration active"),
+            ("Sin calibrar", "Uncalibrated"),
+            ("Circularidad:", "Circularity:"),
+            (
+                "Calibrar centro (64 muestras)",
+                "Calibrate Center (64 samples)",
+            ),
+            ("Iniciar barrido 360°", "Start 360° Sweep"),
+            ("Guardar barrido 360°", "Save 360° Sweep"),
+            ("Restablecer", "Reset"),
+            (
+                "Analizador de Anti-Snapback (LS / RS)",
+                "Anti-Snapback Analyzer (LS / RS)",
+            ),
+            ("Aplicar al perfil", "Apply to Profile"),
+            ("Reiniciar", "Reset"),
+            (
+                "Tester Digital y Debounce Individual",
+                "Digital Tester & Per-Button Debounce",
+            ),
+            ("Perfil global", "Global Profile"),
+            ("0 ms instantáneo", "0 ms Instant"),
+            ("Personalizado (ms)", "Custom (ms)"),
+            ("Guardar debounce (MAC)", "Save Debounce (MAC)"),
+            ("△ Triángulo", "△ Triangle"),
+            ("○ Círculo", "○ Circle"),
+            ("✕ Cruz", "✕ Cross"),
+            ("□ Cuadrado", "□ Square"),
+        ];
+
+        for (es, expected_en) in samples {
+            assert_eq!(tr(UiLang::Es, es), es);
+            assert_eq!(tr(UiLang::En, es), expected_en);
+        }
     }
 }
