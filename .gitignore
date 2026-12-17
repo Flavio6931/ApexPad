@@ -362,3 +362,7 @@ credentials.*
 .project-memory/
 .obsidian/
 .obsidian_vault
+
+# Rust build artifacts
+rust/target/
+rust/Cargo.lock.bak

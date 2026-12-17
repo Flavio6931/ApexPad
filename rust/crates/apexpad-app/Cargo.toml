@@ -1,0 +1,29 @@
+[package]
+name = "apexpad-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "apexpad"
+path = "src/main.rs"
+
+[dependencies]
+apexpad-core = { path = "../apexpad-core" }
+apexpad-win = { path = "../apexpad-win" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+ico = "0.6"
+muda = "0.22"
+parking_lot = "0.13"
+png = "0.18"
+serde_json = "1"
+toml = "1"
+tray-icon = "0.28"
+vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification", "unstable_ds4"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+] }

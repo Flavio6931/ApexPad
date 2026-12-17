@@ -1,0 +1,7 @@
+# Hardening binario PE (Control Flow Guard) portable para cualquier entorno x64.
+# La anonimización dinámica de rutas locales (`--remap-path-prefix`) se inyecta
+# automáticamente durante el empaquetado release en `utils/Build-Rust-Installer.ps1`.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "control-flow-guard",
+]

@@ -8,7 +8,31 @@
 
 Basado en el motor open-source **DS4Windows** (Jays2Kings, Ryochan7, schmaldeo) bajo licencia **GNU General Public License v3 (GPLv3)**, ApexPad introduce un núcleo optimizado de entrada/salida en tiempo real, ajustes ergonómicos para juego competitivo y aislamiento completo de datos de usuario y proceso.
 
-## Mejoras y Optimizaciones Principales (v1.0.0)
+## Edición Nativa en Rust (v0.2.0 — Ultra-Baja RAM)
+
+La carpeta [`rust/`](rust/) contiene la reescritura nativa en **Rust (Edition 2024, x64)** de ApexPad con paridad funcional 1:1 y consumo mínimo de memoria:
+
+- **Arquitectura Dual Motor + UI (`~3–4 MB` RAM residente):** El motor corre sin dependencias GPU en la bandeja del sistema (`apexpad.exe --minimized`); la ventana nativa `egui` (`--ui`) se lanza bajo demanda sobre un Named Pipe restringido por SID y libera toda su RAM/VRAM al cerrarse.
+- **Soporte Multi-Mando Nativo:** DualShock 4 v1/v2/Dongle (USB `0x01`/`0x05`, Bluetooth `0x11` con CRC-32 y escala oficial Sony hasta `100 %` real), DualSense / DualSense Edge, Switch Pro y Joy-Con L/R, con filtro anti-clones ViGEmBus de 3 capas (`HID` + `cfgmgr32` + OUI).
+- **Interfaz y Editor de Perfiles 1:1:** Las 6 pestañas principales (`Mandos`, `Perfiles`, `Perfiles automáticos`, `Ranuras de salida`, `Opciones`, `Registro`) y el editor completo de perfiles (diagrama interactivo, curvas de ejes con editor Bézier personalizado, barra de luz, panel táctil, giroscopio 1€ / volante 360°, importación XML `<DS4Windows>` anti-XXE, servidor UDP DSU y OSC en loopback).
+- **Hardening de Seguridad:** Binario compilado con `Control Flow Guard` (`-C control-flow-guard`), rutas locales remapeadas (`--remap-path-prefix`), pipe exclusivo por SID del usuario actual y cero rutas locales expuestas.
+- **Aislamiento Independiente:** Configuración en `%APPDATA%\ApexPadRust` e instalación en `%LOCALAPPDATA%\Programs\ApexPadRust` sin sobrescribir ni interferir con la edición C#.
+
+### Compilación y Generación del Instalador (Rust x64)
+
+```powershell
+# Ejecutar pruebas y lint estricto
+Push-Location rust
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --workspace
+Pop-Location
+
+# Generar el paquete portable (.zip) y el instalador autocontenido de Windows (.exe) en %TEMP%\ApexPadRust_dist
+powershell -ExecutionPolicy Bypass -File .\utils\Build-Rust-Installer.ps1
+```
+
+## Mejoras y Optimizaciones — Edición C# / WPF (v1.0.2)
 
 - **Zero-Alloc HID I/O Loop:** Reuso de buffers y `ManualResetEventSlim` (`_readWaitEvent`) para minimizar asignaciones en GC Gen0 durante lecturas de alta frecuencia.
 - **Copia SIMD con `Span<byte>`:** Transferencia vectorizada de reportes HID sin sobrecarga de copia tradicional.
