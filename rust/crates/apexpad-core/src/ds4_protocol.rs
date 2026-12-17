@@ -246,16 +246,13 @@ pub fn parse_ds4_input_report(
     })
 }
 
-/// Construye el reporte de salida USB (0x05, 32 bytes) con vibración y barra de luz.
+/// Construye el reporte de salida USB (0x05, 32 bytes) con vibración, barra de luz y control de parpadeo.
 pub fn build_usb_output_report(feedback: HapticFeedback) -> [u8; USB_OUTPUT_REPORT_LEN] {
     let mut buf = [0u8; USB_OUTPUT_REPORT_LEN];
-    let features = if feedback.flash_on == 0 && feedback.flash_off == 0 {
-        0x03 // rumble (0x01) + lightbar (0x02), sin bit de flash hardware 0x04
-    } else {
-        0x07
-    };
     buf[0] = 0x05;
-    buf[1] = features;
+    // En USB 0x05 usar siempre 0x07 (rumble 0x01 | lightbar 0x02 | flash 0x04, estándar oficial Sony/DS4Windows)
+    // garantiza compatibilidad total con placas DS4 v1/v2 oficiales y terceros sin tocar volúmenes de audio (0xF0).
+    buf[1] = 0x07;
     buf[2] = 0x04;
     buf[4] = feedback.rumble_right_fast;
     buf[5] = feedback.rumble_left_slow;
@@ -383,6 +380,24 @@ mod tests {
 
         raw[10] ^= 0xFF;
         assert!(parse_ds4_input_report(&raw, ConnectionType::Bluetooth, true).is_none());
+    }
+
+    #[test]
+    fn build_usb_output_report_sets_exact_length_flags_and_rgb() {
+        let fb = HapticFeedback {
+            rumble_right_fast: 80,
+            rumble_left_slow: 220,
+            lightbar: RgbColor::new(255, 40, 12),
+            flash_on: 0,
+            flash_off: 0,
+        };
+        let out = build_usb_output_report(fb);
+        assert_eq!(out.len(), USB_OUTPUT_REPORT_LEN);
+        assert_eq!(out[0], 0x05);
+        assert_eq!(out[1], 0x07);
+        assert_eq!(out[2], 0x04);
+        assert_eq!((out[4], out[5], out[6], out[7], out[8]), (80, 220, 255, 40, 12));
+        assert_eq!((out[9], out[10]), (0, 0));
     }
 
     #[test]

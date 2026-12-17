@@ -538,6 +538,8 @@ struct ApexClassicUi {
     settings_draft: SettingsDraft,
     name_prompt: Option<(ProfileNameAction, String)>,
     color_picker_slot: Option<(usize, [u8; 3])>,
+    active_preview_slot: Option<usize>,
+    last_picker_preview_at: Option<Instant>,
     show_about_modal: bool,
     show_device_options_modal: bool,
     show_changelog_modal: bool,
@@ -571,6 +573,8 @@ impl ApexClassicUi {
             settings_draft: SettingsDraft::default(),
             name_prompt: None,
             color_picker_slot: None,
+            active_preview_slot: None,
+            last_picker_preview_at: None,
             show_about_modal: false,
             show_device_options_modal: false,
             show_changelog_modal: false,
@@ -628,7 +632,25 @@ impl ApexClassicUi {
         )));
     }
 
+    fn clear_active_lightbar_preview(&mut self) {
+        if let Some(slot) = self.active_preview_slot.take() {
+            let _ = send_ipc_request(&IpcRequest::PreviewSlotLightbar { slot, color: None });
+        }
+    }
+
+    fn send_lightbar_preview(&mut self, slot: usize, color: Option<RgbColor>) {
+        let _ = send_ipc_request(&IpcRequest::PreviewSlotLightbar { slot, color });
+        self.active_preview_slot = if color.is_some() { Some(slot) } else { None };
+        if let Some(col) = color
+            && let Some(ref mut snap) = self.snapshot
+            && let Some(ctrl) = snap.controllers.iter_mut().find(|c| c.slot == slot)
+        {
+            ctrl.lightbar = col;
+        }
+    }
+
     fn close_profile_editor(&mut self, ctx: &egui::Context) {
+        self.clear_active_lightbar_preview();
         let opened_from_controller = self.editing_controller_slot.take().is_some();
         self.profile_editor = None;
         if opened_from_controller {
@@ -710,21 +732,24 @@ impl eframe::App for ApexClassicUi {
                 .as_ref()
                 .is_some_and(|s| !s.settings.minimize_to_taskbar)
         {
+            self.clear_active_lightbar_preview();
             self.minimize_only_close = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
 
-        if ui.ctx().input(|i| i.viewport().close_requested())
-            && !self.minimize_only_close
-            && !self.engine_stop_sent
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| !s.settings.close_minimizes)
-        {
-            self.engine_stop_sent = true;
-            let _ = send_ipc_request(&IpcRequest::StopEngine);
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            self.clear_active_lightbar_preview();
+            if !self.minimize_only_close
+                && !self.engine_stop_sent
+                && self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| !s.settings.close_minimizes)
+            {
+                self.engine_stop_sent = true;
+                let _ = send_ipc_request(&IpcRequest::StopEngine);
+            }
         }
         let poll_interval = if self.profile_editor.is_some()
             && self
@@ -1746,12 +1771,14 @@ impl ApexClassicUi {
                 }
             }
             EditorAction::Apply(prof) => {
+                self.clear_active_lightbar_preview();
                 match self.save_editor_profile(prof, &original_name) {
                     Ok(saved_name) => {
                         self.selected_profile_name = Some(saved_name.clone());
                         if let Some(ref mut editor) = self.profile_editor {
                             editor.original_name = saved_name.clone();
                             editor.profile.name = saved_name;
+                            editor.reset_lightbar_preview();
                         }
                     }
                     Err(err) => self.set_temp_status(err),
@@ -1766,6 +1793,9 @@ impl ApexClassicUi {
                     heavy,
                     light,
                 });
+            }
+            EditorAction::PreviewLightbar(color) => {
+                self.send_lightbar_preview(target_slot, color);
             }
             EditorAction::CalibrateGyro => {
                 self.send_cmd(IpcRequest::CalibrateGyro { slot: target_slot });
@@ -2383,36 +2413,116 @@ impl ApexClassicUi {
 
         if let Some((slot, mut rgb)) = self.color_picker_slot {
             let mut open = true;
-            let mut apply = false;
-            let mut close_clicked = false;
+            let mut live_changed = false;
+            let mut apply_and_close = false;
+            let mut reset_to_profile = false;
+            let mut cancel_clicked = false;
             egui::Window::new(format!("Color barra de luz · Mando #{}", slot + 1))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
                 .show(ctx, |ui| {
+                    let pal = UiPalette::from_ui(ui);
+                    let mut c32 = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    if egui::color_picker::color_picker_color32(
+                        ui,
+                        &mut c32,
+                        egui::color_picker::Alpha::Opaque,
+                    ) {
+                        rgb = [c32.r(), c32.g(), c32.b()];
+                        live_changed = true;
+                    }
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(tr(lang, "Seleccionar color:"));
-                        if ui.color_edit_button_srgb(&mut rgb).changed() {
-                            apply = true;
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        const QUICK_PRESETS: [(&str, [u8; 3]); 8] = [
+                            ("Cian Apex", [8, 145, 178]),
+                            ("Azul PS", [0, 0, 255]),
+                            ("Rojo", [255, 0, 0]),
+                            ("Verde", [0, 220, 60]),
+                            ("Morado", [168, 85, 247]),
+                            ("Amarillo", [250, 204, 21]),
+                            ("Blanco", [255, 255, 255]),
+                            ("Apagado", [0, 0, 0]),
+                        ];
+                        for (name, preset) in QUICK_PRESETS {
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::ZERO,
+                                Color32::from_rgb(preset[0], preset[1], preset[2]),
+                            );
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::ZERO,
+                                Stroke::new(1.0, pal.border),
+                                egui::StrokeKind::Inside,
+                            );
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(name)
+                                .clicked()
+                            {
+                                rgb = preset;
+                                live_changed = true;
+                            }
                         }
                     });
-                    ui.add_space(6.0);
-                    if ui.button(tr(lang, "Cerrar")).clicked() {
-                        apply = true;
-                        close_clicked = true;
-                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if draw_wpf_button(ui, tr(lang, "Aplicar"), Vec2::new(72.0, 24.0), true)
+                            .clicked()
+                        {
+                            apply_and_close = true;
+                        }
+                        if draw_wpf_button(
+                            ui,
+                            if lang == UiLang::En {
+                                "Use profile color"
+                            } else {
+                                "Color del perfil"
+                            },
+                            Vec2::new(108.0, 24.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            reset_to_profile = true;
+                        }
+                        if draw_wpf_button(ui, tr(lang, "Cancelar"), Vec2::new(72.0, 24.0), true)
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                    });
                 });
-            if apply {
+
+            if reset_to_profile {
+                self.active_preview_slot = None;
+                self.send_cmd(IpcRequest::ClearSlotLightbarColor { slot });
+                self.color_picker_slot = None;
+            } else if apply_and_close {
+                self.active_preview_slot = None;
                 self.send_cmd(IpcRequest::SetSlotLightbarColor {
                     slot,
                     color: RgbColor::new(rgb[0], rgb[1], rgb[2]),
                 });
-            }
-            self.color_picker_slot = if open && !close_clicked {
-                Some((slot, rgb))
+                self.color_picker_slot = None;
+            } else if !open || cancel_clicked {
+                self.clear_active_lightbar_preview();
+                self.color_picker_slot = None;
             } else {
-                None
-            };
+                if live_changed
+                    && self
+                        .last_picker_preview_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(28))
+                {
+                    self.last_picker_preview_at = Some(Instant::now());
+                    self.send_lightbar_preview(slot, Some(RgbColor::new(rgb[0], rgb[1], rgb[2])));
+                }
+                self.color_picker_slot = Some((slot, rgb));
+            }
         }
 
         if self.show_device_options_modal {

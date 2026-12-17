@@ -105,6 +105,8 @@ struct ControllerSlotControl {
     profile_name: RwLock<String>,
     linked_profile: AtomicBool,
     custom_color: RwLock<Option<RgbColor>>,
+    preview_color: RwLock<Option<RgbColor>>,
+    feedback_dirty: AtomicBool,
     hidden_instance_id: Mutex<Option<String>>,
     test_rumble_until_ms: AtomicU64,
     test_rumble_heavy: AtomicU8,
@@ -1307,6 +1309,7 @@ pub struct ApexEngine {
     settings_save_lock: Mutex<()>,
     settings_version: AtomicU64,
     profiles: RwLock<Vec<ProfileConfig>>,
+    profile_version: AtomicU64,
     auto_profiles: RwLock<AutoProfileStore>,
     auto_profiles_version: AtomicU64,
     active_foreground_app: RwLock<String>,
@@ -1379,6 +1382,7 @@ impl ApexEngine {
             settings_save_lock: Mutex::new(()),
             settings_version: AtomicU64::new(1),
             profiles: RwLock::new(profiles),
+            profile_version: AtomicU64::new(1),
             auto_profiles: RwLock::new(auto_profiles),
             auto_profiles_version: AtomicU64::new(1),
             active_foreground_app: RwLock::new(String::new()),
@@ -1869,6 +1873,7 @@ impl ApexEngine {
             ctrl.test_rumble_light.store(light, Ordering::Relaxed);
             ctrl.test_rumble_until_ms
                 .store(now_ms.saturating_add(duration_ms), Ordering::Release);
+            ctrl.feedback_dirty.store(true, Ordering::Release);
         }
         let msg = format!(
             "Pulso de vibración (fuerte={heavy}, suave={light}, {duration_ms} ms) enviado al mando #{}",
@@ -2004,6 +2009,9 @@ impl ApexEngine {
         if let Some(ctrl) = ctrl_opt {
             *ctrl.profile_name.write() = resolved_name.clone();
             *ctrl.custom_color.write() = None;
+            *ctrl.preview_color.write() = None;
+            ctrl.feedback_dirty.store(true, Ordering::Release);
+            self.profile_version.fetch_add(1, Ordering::Release);
             ctrl.snapshot.write().profile_name = resolved_name.clone();
             if slot < MAX_SLOTS {
                 *self.slot_target_override[slot].lock() = None;
@@ -2411,7 +2419,9 @@ impl ApexEngine {
             IpcRequest::SetSlotLightbarColor { slot, color } => {
                 let ctrl_opt = self.slots.read().get(&slot).cloned();
                 if let Some(ctrl) = ctrl_opt {
+                    *ctrl.preview_color.write() = None;
                     *ctrl.custom_color.write() = Some(color);
+                    ctrl.feedback_dirty.store(true, Ordering::Release);
                     ctrl.snapshot.write().lightbar = color;
                     if let Some(mac_key) = normalize_mac_key(&ctrl.mac)
                         && let Err(err) = self.persist_settings_mutation(|s| {
@@ -2433,6 +2443,48 @@ impl ApexEngine {
                         message: format!(
                             "Color LED actualizado (#{:02X}{:02X}{:02X}) en mando #{}.",
                             color.r, color.g, color.b, slot + 1
+                        ),
+                    }
+                } else {
+                    IpcResponse::Error {
+                        message: format!("Ranura #{} sin mando activo", slot + 1),
+                    }
+                }
+            }
+            IpcRequest::PreviewSlotLightbar { slot, color } => {
+                let ctrl_opt = self.slots.read().get(&slot).cloned();
+                if let Some(ctrl) = ctrl_opt {
+                    *ctrl.preview_color.write() = color;
+                    ctrl.feedback_dirty.store(true, Ordering::Release);
+                    if let Some(c) = color {
+                        ctrl.snapshot.write().lightbar = c;
+                    }
+                    IpcResponse::Ok {
+                        message: String::new(),
+                    }
+                } else {
+                    IpcResponse::Ok {
+                        message: String::new(),
+                    }
+                }
+            }
+            IpcRequest::ClearSlotLightbarColor { slot } => {
+                let ctrl_opt = self.slots.read().get(&slot).cloned();
+                if let Some(ctrl) = ctrl_opt {
+                    *ctrl.preview_color.write() = None;
+                    *ctrl.custom_color.write() = None;
+                    ctrl.feedback_dirty.store(true, Ordering::Release);
+                    if let Some(mac_key) = normalize_mac_key(&ctrl.mac) {
+                        let _ = self.persist_settings_mutation(|s| {
+                            let r1 = s.custom_slot_colors.remove(&mac_key).is_some();
+                            let r2 = s.custom_slot_colors.remove(&ctrl.mac).is_some();
+                            r1 || r2
+                        });
+                    }
+                    IpcResponse::Ok {
+                        message: format!(
+                            "Color LED del mando #{} restablecido al perfil activo.",
+                            slot + 1
                         ),
                     }
                 } else {
@@ -2485,6 +2537,38 @@ impl ApexEngine {
                                 profiles.sort_by(|a, b| a.name.cmp(&b.name));
                             }
                         }
+                        // Limpiar vista previa y override manual previo en los mandos que usen este perfil
+                        // para que los ajustes guardados en `Barra de luz` se apliquen de inmediato.
+                        let mut affected_macs: Vec<(String, Option<String>)> = Vec::new();
+                        {
+                            let slots = self.slots.read();
+                            for ctrl in slots.values() {
+                                if ctrl.profile_name.read().eq_ignore_ascii_case(&profile.name) {
+                                    *ctrl.preview_color.write() = None;
+                                    let had_custom = ctrl.custom_color.write().take().is_some();
+                                    ctrl.feedback_dirty.store(true, Ordering::Release);
+                                    if had_custom {
+                                        affected_macs.push((
+                                            ctrl.mac.clone(),
+                                            normalize_mac_key(&ctrl.mac),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if !affected_macs.is_empty() {
+                            let _ = self.persist_settings_mutation(|s| {
+                                let mut changed = false;
+                                for (raw_mac, norm_mac) in &affected_macs {
+                                    if let Some(key) = norm_mac {
+                                        changed |= s.custom_slot_colors.remove(key).is_some();
+                                    }
+                                    changed |= s.custom_slot_colors.remove(raw_mac).is_some();
+                                }
+                                changed
+                            });
+                        }
+                        self.profile_version.fetch_add(1, Ordering::Release);
                         let msg = format!("Perfil \"{}\" guardado y aplicado.", profile.name);
                         self.set_status(&msg, false);
                         IpcResponse::Ok { message: msg }
@@ -3240,6 +3324,8 @@ impl ApexEngine {
             profile_name: RwLock::new(initial_profile.name.clone()),
             linked_profile: AtomicBool::new(is_linked),
             custom_color: RwLock::new(saved_custom_color),
+            preview_color: RwLock::new(None),
+            feedback_dirty: AtomicBool::new(false),
             hidden_instance_id: Mutex::new(hidden_instance_id),
             test_rumble_until_ms: AtomicU64::new(0),
             test_rumble_heavy: AtomicU8::new(0),
@@ -3446,6 +3532,8 @@ impl ApexEngine {
         let mut last_ui_sync = worker_started_at;
         let mut last_profile_check = worker_started_at;
         let mut last_monitor_sync = worker_started_at;
+        let mut last_write_err_log: Option<Instant> = None;
+        let mut cached_profile_ver = self.profile_version.load(Ordering::Acquire);
         let mut crc_errors = 0u32;
         let mut dsu_packet_counter = 0u32;
         let mut axis_runtime = AxisRuntimeState::default();
@@ -3560,7 +3648,11 @@ impl ApexEngine {
                 cached_monitors = self.get_monitors_cached();
             }
 
-            if last_profile_check.elapsed() >= Duration::from_millis(150) {
+            let cur_profile_ver = self.profile_version.load(Ordering::Acquire);
+            if cur_profile_ver != cached_profile_ver
+                || last_profile_check.elapsed() >= Duration::from_millis(150)
+            {
+                cached_profile_ver = cur_profile_ver;
                 last_profile_check = Instant::now();
                 let wanted_name = ctrl.profile_name.read().clone();
                 let latest = self.get_profile(&wanted_name);
@@ -4071,6 +4163,7 @@ impl ApexEngine {
 
                     let high_latency_alert = cached_flags.flash_high_latency
                         && ema_latency_ms >= cached_flags.flash_high_latency_ms;
+                    let preview_col = *ctrl.preview_color.read();
                     let custom_col = *ctrl.custom_color.read();
                     let led = resolve_lightbar_color(
                         &active_profile,
@@ -4079,6 +4172,7 @@ impl ApexEngine {
                         elapsed_ms,
                         high_latency_alert,
                         elapsed_ms < battery_check_until_ms,
+                        preview_col,
                         custom_col,
                         ds4_game_led,
                     );
@@ -4092,13 +4186,30 @@ impl ApexEngine {
                     };
 
                     if active_profile.enable_output_data_to_ds4 {
-                        let need_send = feedback != last_feedback
+                        let forced_dirty = ctrl.feedback_dirty.swap(false, Ordering::AcqRel);
+                        let need_send = forced_dirty
+                            || feedback != last_feedback
                             || last_output_sent.elapsed() >= Duration::from_secs(4);
-                        if need_send && last_output_sent.elapsed() >= Duration::from_millis(8) {
-                            send_controller_feedback(&hid, feedback, active_profile.bt_poll_rate);
-                            last_feedback = feedback;
-                            last_output_sent = now;
-                            ever_sent_output = true;
+                        if need_send
+                            && (forced_dirty || last_output_sent.elapsed() >= Duration::from_millis(8))
+                        {
+                            if send_controller_feedback(&hid, feedback, active_profile.bt_poll_rate) {
+                                last_feedback = feedback;
+                                last_output_sent = now;
+                                ever_sent_output = true;
+                            } else if last_write_err_log
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                            {
+                                last_write_err_log = Some(now);
+                                self.push_log(
+                                    &format!(
+                                        "Mando #{}: fallo al enviar reporte LED/vibración al dispositivo HID ({:?}).",
+                                        slot + 1,
+                                        hid.info.connection
+                                    ),
+                                    true,
+                                );
+                            }
                         }
                     }
 
@@ -4438,7 +4549,7 @@ fn reconcile_auto_profiles_on_delete(store: &mut AutoProfileStore, deleted_name:
 }
 
 /// Resuelve el color final de la barra de luz respetando prioridades:
-/// alerta de latencia alta > pulso temporal de comprobación de batería > color manual > Passthru/DS4 > perfil.
+/// alerta de latencia alta > pulso de batería > vista previa en vivo > color manual > Passthru/DS4 > perfil.
 #[allow(clippy::too_many_arguments)]
 fn resolve_lightbar_color(
     profile: &ProfileConfig,
@@ -4447,6 +4558,7 @@ fn resolve_lightbar_color(
     elapsed_ms: u64,
     high_latency_alert: bool,
     battery_check_active: bool,
+    preview_color: Option<RgbColor>,
     custom_color: Option<RgbColor>,
     ds4_game_led: Option<RgbColor>,
 ) -> RgbColor {
@@ -4473,6 +4585,9 @@ fn resolve_lightbar_color(
             (base.b as f32 * k).round().clamp(0.0, 255.0) as u8,
         );
     }
+    if let Some(preview_col) = preview_color {
+        return preview_col;
+    }
     if let Some(override_col) = custom_color {
         return override_col;
     }
@@ -4485,11 +4600,16 @@ fn resolve_lightbar_color(
 }
 
 /// Envía el reporte de salida háptico/LED adecuado a la familia y transporte del mando.
-fn send_controller_feedback(hid: &OpenHidDevice, feedback: HapticFeedback, bt_poll_rate: u8) {
+fn send_controller_feedback(
+    hid: &OpenHidDevice,
+    feedback: HapticFeedback,
+    bt_poll_rate: u8,
+) -> bool {
     let pkt = build_output_report(hid.info.kind, hid.info.connection, feedback, bt_poll_rate);
-    if !pkt.is_empty() {
-        let _ = hid.write_output_report(&pkt);
+    if pkt.is_empty() {
+        return true;
     }
+    hid.write_output_report(&pkt)
 }
 
 /// Convierte cuentas IMU crudas (`ControllerState.accel`/`gyro`) a unidades Cemuhook DSU (G y deg/s).
@@ -4833,36 +4953,111 @@ mod tests {
         prof.lightbar_mode = LightbarMode::Passthru;
         let game = RgbColor::new(10, 200, 50);
         let manual = RgbColor::new(250, 100, 0);
+        let preview = RgbColor::new(180, 0, 255);
 
         // 1) Alerta de latencia alta prevalece sobre todo.
         assert_eq!(
-            resolve_lightbar_color(&prof, 80, false, 0, true, true, Some(manual), Some(game)),
+            resolve_lightbar_color(
+                &prof,
+                80,
+                false,
+                0,
+                true,
+                true,
+                Some(preview),
+                Some(manual),
+                Some(game)
+            ),
             RgbColor::RED
         );
-        // 2) Pulso de batería prevalece sobre color manual y Passthru.
-        let bat_col =
-            resolve_lightbar_color(&prof, 90, false, 100, false, true, Some(manual), Some(game));
+        // 2) Pulso de batería prevalece sobre vista previa, color manual y Passthru.
+        let bat_col = resolve_lightbar_color(
+            &prof,
+            90,
+            false,
+            100,
+            false,
+            true,
+            Some(preview),
+            Some(manual),
+            Some(game),
+        );
         assert!(bat_col.g > bat_col.r && bat_col.g > bat_col.b);
-        // 3) Color manual prevalece sobre Passthru/DS4.
+        // 3) Vista previa en vivo del editor prevalece sobre color manual y Passthru.
         assert_eq!(
-            resolve_lightbar_color(&prof, 80, false, 100, false, false, Some(manual), Some(game)),
+            resolve_lightbar_color(
+                &prof,
+                80,
+                false,
+                100,
+                false,
+                false,
+                Some(preview),
+                Some(manual),
+                Some(game)
+            ),
+            preview
+        );
+        // 4) Color manual prevalece sobre Passthru/DS4.
+        assert_eq!(
+            resolve_lightbar_color(
+                &prof,
+                80,
+                false,
+                100,
+                false,
+                false,
+                None,
+                Some(manual),
+                Some(game)
+            ),
             manual
         );
-        // 4) Passthru aplica el LED del juego DS4.
+        // 5) Passthru aplica el LED del juego DS4.
         assert_eq!(
-            resolve_lightbar_color(&prof, 80, false, 100, false, false, None, Some(game)),
+            resolve_lightbar_color(
+                &prof,
+                80,
+                false,
+                100,
+                false,
+                false,
+                None,
+                None,
+                Some(game)
+            ),
             game
         );
-        // 5) En modo Normal, `ds4_game_led` (p. ej. notificación inicial negra de ViGEmBus)
+        // 6) En modo Normal, `ds4_game_led` (p. ej. notificación inicial negra de ViGEmBus)
         //    debe ignorarse y aplicarse el color configurado del perfil.
         prof.lightbar_mode = LightbarMode::Normal;
         prof.led_as_battery = false;
         assert_eq!(
-            resolve_lightbar_color(&prof, 80, false, 100, false, false, None, Some(RgbColor::OFF)),
+            resolve_lightbar_color(
+                &prof,
+                80,
+                false,
+                100,
+                false,
+                false,
+                None,
+                None,
+                Some(RgbColor::OFF)
+            ),
             prof.lightbar_color
         );
         assert_eq!(
-            resolve_lightbar_color(&prof, 80, false, 100, false, false, None, Some(game)),
+            resolve_lightbar_color(
+                &prof,
+                80,
+                false,
+                100,
+                false,
+                false,
+                None,
+                None,
+                Some(game)
+            ),
             prof.lightbar_color
         );
     }

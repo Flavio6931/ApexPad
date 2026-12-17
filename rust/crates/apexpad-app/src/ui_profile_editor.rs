@@ -3,9 +3,10 @@
 //! `Controller Readings` en tiempo real y pestañas derechas de ejes, LED, táctil, giroscopio y otros.
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use apexpad_core::ipc::{ControllerSnapshot, is_button_pressed_in_mask};
-use apexpad_core::mapping::{eval_custom_bezier, parse_bezier_points};
+use apexpad_core::mapping::{compute_lightbar_color, eval_custom_bezier, parse_bezier_points};
 use apexpad_core::profile::{
     DEFAULT_CUSTOM_BEZIER, DeadZoneType, Ds4TriggerOutputMode, DualSenseRumbleMode, GyroEvalCond,
     GyroOutputMode, GyroSteeringWheelAxis, LightbarAlertMode, LightbarChargingMode, LightbarMode,
@@ -46,6 +47,7 @@ pub enum EditorAction {
     Apply(ProfileConfig),
     Cancel,
     TestRumbleMotor { heavy: u8, light: u8 },
+    PreviewLightbar(Option<RgbColor>),
     CalibrateGyro,
     KeepWindowSize([f32; 2]),
     Status(String),
@@ -188,6 +190,10 @@ pub struct ProfileEditorState {
     keep_size_active: bool,
     show_flash_color_popup: bool,
     show_low_color_popup: bool,
+    lightbar_preview_active: bool,
+    last_preview_color: Option<RgbColor>,
+    last_preview_sent_at: Option<Instant>,
+    preview_clock_start: Instant,
 }
 
 impl ProfileEditorState {
@@ -234,7 +240,18 @@ impl ProfileEditorState {
             keep_size_active: false,
             show_flash_color_popup: false,
             show_low_color_popup: false,
+            lightbar_preview_active: false,
+            last_preview_color: None,
+            last_preview_sent_at: None,
+            preview_clock_start: Instant::now(),
         }
+    }
+
+    /// Restablece el estado de vista previa de barra de luz tras guardar/aplicar cambios al motor.
+    pub fn reset_lightbar_preview(&mut self) {
+        self.lightbar_preview_active = false;
+        self.last_preview_color = None;
+        self.last_preview_sent_at = None;
     }
 }
 
@@ -433,7 +450,7 @@ fn draw_wpf_slider(
 
     if enabled {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if (resp.clicked() || resp.dragged())
+        if (resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged())
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let rel = ((pos.x - (rect.left() + thumb_w * 0.5)) / usable_w).clamp(0.0, 1.0);
@@ -596,6 +613,7 @@ fn draw_vertical_trigger_slider(
 }
 
 /// Dibuja un cuadradito de color con borde 1 px y un selector emergente RGB al pulsarlo.
+/// Devuelve `true` si el color cambió durante el fotograma actual.
 fn draw_wpf_color_swatch(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -604,7 +622,8 @@ fn draw_wpf_color_swatch(
     popup_open: &mut bool,
     enabled: bool,
     lang: UiLang,
-) {
+) -> bool {
+    let mut changed = false;
     let pal = UiPalette::from_ui(ui);
     let sense = if enabled {
         egui::Sense::click()
@@ -645,6 +664,7 @@ fn draw_wpf_color_swatch(
                             egui::color_picker::Alpha::Opaque,
                         ) {
                             *color = RgbColor::new(c32.r(), c32.g(), c32.b());
+                            changed = true;
                         }
                         ui.add_space(4.0);
                         if draw_compact_wpf_button(
@@ -671,6 +691,7 @@ fn draw_wpf_color_swatch(
             *popup_open = false;
         }
     }
+    changed
 }
 
 // ================================================================================================
@@ -796,8 +817,7 @@ pub fn render_profile_editor_1to1(
                                     EditorAction::None
                                 }
                                 EditorRightTab::Lightbar => {
-                                    render_lightbar_right_tab(ui, state, lang);
-                                    EditorAction::None
+                                    render_lightbar_right_tab(ui, state, controller_snap, lang)
                                 }
                                 EditorRightTab::Touchpad => {
                                     render_touchpad_right_tab(ui, state, lang);
@@ -1322,9 +1342,9 @@ fn render_controls_left_tab(
                 let painter = ui.painter();
                 painter.image(atlas.base.id(), base_rect, uv, Color32::WHITE);
 
-                // Lightbar tintado con el color del perfil en (150/440, 28/220, 138/440, 12/220).
+                // Lightbar tintado con el color en vista previa o del perfil en (150/440, 28/220, 138/440, 12/220).
                 let lb_rect = map_rect([150.0, 28.0, 138.0, 12.0]);
-                let lb_col = state.profile.lightbar_color;
+                let lb_col = state.last_preview_color.unwrap_or(state.profile.lightbar_color);
                 let lb_tint = Color32::from_rgb(lb_col.r, lb_col.g, lb_col.b);
                 painter.image(atlas.lightbar.id(), lb_rect, uv, lb_tint);
 
@@ -2877,8 +2897,34 @@ fn lightbar_charging_mode_label(mode: LightbarChargingMode) -> &'static str {
     }
 }
 
-fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, lang: UiLang) {
+/// Escala un color RGB por el porcentaje de brillo máximo (`0..=100`) para vista previa inmediata.
+#[inline]
+fn scale_lightbar_brightness(col: RgbColor, brightness_pct: u8) -> RgbColor {
+    let pct = brightness_pct.min(100);
+    if pct >= 100 {
+        return col;
+    }
+    let k = f32::from(pct) / 100.0;
+    RgbColor::new(
+        (f32::from(col.r) * k).round().clamp(0.0, 255.0) as u8,
+        (f32::from(col.g) * k).round().clamp(0.0, 255.0) as u8,
+        (f32::from(col.b) * k).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn render_lightbar_right_tab(
+    ui: &mut egui::Ui,
+    state: &mut ProfileEditorState,
+    controller_snap: Option<&ControllerSnapshot>,
+    lang: UiLang,
+) -> EditorAction {
     let pal = UiPalette::from_ui(ui);
+    let mut main_changed = false;
+    let mut low_changed = false;
+    let mut flash_changed = false;
+    let mut other_changed = false;
+    let prev_mode = state.profile.lightbar_mode;
+
     // SIN GroupBox exterior `Barra de luz` — directo con `Modo de salida:` + línea cian `#0891B2`.
     egui::Frame::new()
         .inner_margin(egui::Margin {
@@ -2911,6 +2957,9 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
                         );
                     });
             });
+            if state.profile.lightbar_mode != prev_mode {
+                other_changed = true;
+            }
 
             ui.add_space(4.0);
             draw_cyan_separator(ui);
@@ -2935,18 +2984,39 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
             ui.allocate_ui(Vec2::new(pair_w, 112.0), |ui| {
                 ui.columns(2, |cols| {
                     draw_editor_group_box(&mut cols[0], "Todo", 112.0, |ui| {
-                        draw_rgb_channel_sliders(
+                        main_changed |= draw_rgb_channel_sliders(
                             ui,
                             "lb_main",
                             &mut state.profile.lightbar_color,
                             box_slider_w,
                             true,
                         );
-                        ui.add_space(15.0);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let c = state.profile.lightbar_color;
+                            let (sw_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(28.0, 11.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                sw_rect,
+                                CornerRadius::ZERO,
+                                Color32::from_rgb(c.r, c.g, c.b),
+                            );
+                            ui.painter().rect_stroke(
+                                sw_rect,
+                                CornerRadius::ZERO,
+                                Stroke::new(1.0, pal.border),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b))
+                                    .size(10.5)
+                                    .color(pal.disabled_text),
+                            );
+                        });
                     });
 
                     draw_editor_group_box(&mut cols[1], "Vacía", 112.0, |ui| {
-                        draw_rgb_channel_sliders(
+                        low_changed |= draw_rgb_channel_sliders(
                             ui,
                             "lb_empty",
                             &mut state.profile.low_battery_color,
@@ -2955,7 +3025,7 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
                         );
                         ui.add_space(4.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            draw_wpf_color_swatch(
+                            low_changed |= draw_wpf_color_swatch(
                                 ui,
                                 "lb_low_color_popup",
                                 &mut state.profile.low_battery_color,
@@ -2974,6 +3044,7 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
             // Fila: ComboBox `Pulsar al ≤` / `Parpadear al ≤` (`profile.lightbar_alert_mode`) + spinner + `%` + color alerta.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let prev_alert = state.profile.lightbar_alert_mode;
                 egui::ComboBox::from_id_salt("lb_flash_mode_combo")
                     .width(96.0)
                     .selected_text(lightbar_alert_mode_label(state.profile.lightbar_alert_mode))
@@ -2986,12 +3057,16 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
                             );
                         }
                     });
+                if state.profile.lightbar_alert_mode != prev_alert {
+                    other_changed = true;
+                }
                 let mut flash_i16 = i16::from(state.profile.flash_at_battery.min(100));
                 if wpf_i16_updown(ui, "lb_flash_at", &mut flash_i16, 0, 100, 10, 52.0, true) {
                     state.profile.flash_at_battery = flash_i16.clamp(0, 100) as u8;
+                    other_changed = true;
                 }
                 ui.label(egui::RichText::new("%").size(12.0).color(pal.text));
-                draw_wpf_color_swatch(
+                flash_changed |= draw_wpf_color_swatch(
                     ui,
                     "lb_flash_color_popup",
                     &mut state.profile.flash_color,
@@ -3008,6 +3083,7 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(egui::RichText::new("Mientras carga:").size(12.0).color(pal.text));
+                let prev_chg = state.profile.lightbar_charging_mode;
                 egui::ComboBox::from_id_salt("lb_charging_combo")
                     .width(86.0)
                     .selected_text(lightbar_charging_mode_label(
@@ -3027,14 +3103,22 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
                             );
                         }
                     });
+                if state.profile.lightbar_charging_mode != prev_chg {
+                    other_changed = true;
+                }
             });
 
             ui.add_space(8.0);
 
-            ui.checkbox(
-                &mut state.profile.led_as_battery,
-                "Color según % de batería",
-            );
+            if ui
+                .checkbox(
+                    &mut state.profile.led_as_battery,
+                    "Color según % de batería",
+                )
+                .changed()
+            {
+                other_changed = true;
+            }
 
             ui.add_space(10.0);
 
@@ -3048,6 +3132,7 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
                     .clicked()
                 {
                     state.profile.lightbar_cycle_sec = if rainbow_on { 0 } else { 5 };
+                    other_changed = true;
                 }
                 let mut cycle_i16 = state.profile.lightbar_cycle_sec.min(60) as i16;
                 if wpf_i16_updown(
@@ -3061,6 +3146,7 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
                     rainbow_on,
                 ) {
                     state.profile.lightbar_cycle_sec = cycle_i16.clamp(0, 60) as u16;
+                    other_changed = true;
                 }
                 ui.label(egui::RichText::new("s/ciclo").size(12.0).color(pal.text));
 
@@ -3087,6 +3173,7 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
                     ) {
                         state.profile.lightbar_brightness_pct =
                             bright_f.round().clamp(0.0, 100.0) as u8;
+                        other_changed = true;
                     }
                 });
             });
@@ -3094,6 +3181,56 @@ fn render_lightbar_right_tab(ui: &mut egui::Ui, state: &mut ProfileEditorState, 
             ui.add_space(10.0);
             draw_dark_separator(ui);
         });
+
+    let any_edited = main_changed || low_changed || flash_changed || other_changed;
+    let popup_active = state.show_flash_color_popup || state.show_low_color_popup;
+    if state.profile.lightbar_mode == LightbarMode::Passthru {
+        if state.lightbar_preview_active || other_changed {
+            state.lightbar_preview_active = false;
+            state.last_preview_color = None;
+            state.last_preview_sent_at = Some(Instant::now());
+            return EditorAction::PreviewLightbar(None);
+        }
+        return EditorAction::None;
+    }
+
+    if any_edited || popup_active {
+        state.lightbar_preview_active = true;
+    }
+
+    if !state.lightbar_preview_active {
+        return EditorAction::None;
+    }
+
+    let bat = controller_snap.map(|c| c.battery).unwrap_or(100);
+    let chg = controller_snap.map(|c| c.charging).unwrap_or(false);
+    let elapsed_ms = state.preview_clock_start.elapsed().as_millis() as u64;
+    let desired = if state.show_flash_color_popup || flash_changed {
+        scale_lightbar_brightness(state.profile.flash_color, state.profile.lightbar_brightness_pct)
+    } else if state.show_low_color_popup || low_changed {
+        scale_lightbar_brightness(
+            state.profile.low_battery_color,
+            state.profile.lightbar_brightness_pct,
+        )
+    } else if main_changed {
+        scale_lightbar_brightness(
+            state.profile.lightbar_color,
+            state.profile.lightbar_brightness_pct,
+        )
+    } else {
+        compute_lightbar_color(&state.profile, bat, chg, elapsed_ms)
+    };
+
+    let throttle_elapsed = state
+        .last_preview_sent_at
+        .is_none_or(|t| t.elapsed() >= Duration::from_millis(28));
+    if Some(desired) != state.last_preview_color && throttle_elapsed {
+        state.last_preview_color = Some(desired);
+        state.last_preview_sent_at = Some(Instant::now());
+        return EditorAction::PreviewLightbar(Some(desired));
+    }
+
+    EditorAction::None
 }
 
 fn draw_rgb_channel_sliders(
@@ -3102,8 +3239,9 @@ fn draw_rgb_channel_sliders(
     color: &mut RgbColor,
     slider_w: f32,
     enabled: bool,
-) {
+) -> bool {
     let pal = UiPalette::from_ui(ui);
+    let mut changed = false;
     ui.add_enabled_ui(enabled, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
 
@@ -3124,6 +3262,7 @@ fn draw_rgb_channel_sliders(
                 slider_w,
             ) {
                 color.r = r_f.round().clamp(0.0, 255.0) as u8;
+                changed = true;
             }
         });
 
@@ -3144,6 +3283,7 @@ fn draw_rgb_channel_sliders(
                 slider_w,
             ) {
                 color.g = g_f.round().clamp(0.0, 255.0) as u8;
+                changed = true;
             }
         });
 
@@ -3164,9 +3304,11 @@ fn draw_rgb_channel_sliders(
                 slider_w,
             ) {
                 color.b = b_f.round().clamp(0.0, 255.0) as u8;
+                changed = true;
             }
         });
     });
+    changed
 }
 
 // ================================================================================================
@@ -5353,5 +5495,63 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(val_rgb, 0.0);
         assert_eq!(val_bright, 100.0);
+    }
+
+    #[test]
+    fn lightbar_live_preview_scales_brightness_and_emits_preview_action() {
+        assert_eq!(
+            scale_lightbar_brightness(RgbColor::new(200, 100, 50), 50),
+            RgbColor::new(100, 50, 25)
+        );
+        assert_eq!(
+            scale_lightbar_brightness(RgbColor::new(200, 100, 50), 0),
+            RgbColor::OFF
+        );
+
+        let mut state = ProfileEditorState::new(ProfileConfig::default_x360());
+        state.right_tab = EditorRightTab::Lightbar;
+        state.profile.lightbar_color = RgbColor::new(255, 20, 40);
+        state.profile.led_as_battery = false;
+        state.profile.lightbar_brightness_pct = 50;
+        state.lightbar_preview_active = true;
+
+        let profiles = vec![state.profile.clone()];
+        let snap = sample_controller_snapshot();
+        let ctx = egui::Context::default();
+        let mut emitted = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let act = render_profile_editor_1to1(
+                ui,
+                &mut state,
+                &profiles,
+                Some(&snap),
+                std::ptr::null_mut(),
+                UiLang::Es,
+            );
+            if let EditorAction::PreviewLightbar(col) = act {
+                emitted = Some(col);
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(emitted, Some(Some(RgbColor::new(128, 10, 20))));
+
+        // Cambiar a Passthru limpia la vista previa activa.
+        state.profile.lightbar_mode = LightbarMode::Passthru;
+        let mut cleared = false;
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let act = render_profile_editor_1to1(
+                ui,
+                &mut state,
+                &profiles,
+                Some(&snap),
+                std::ptr::null_mut(),
+                UiLang::Es,
+            );
+            if matches!(act, EditorAction::PreviewLightbar(None)) {
+                cleared = true;
+            }
+        });
+        out2.textures_delta.clear();
+        assert!(cleared);
     }
 }

@@ -241,6 +241,8 @@ pub enum IpcRequest {
     SelectProfile { slot: usize, profile_name: String },
     SetLinkedProfile { slot: usize, linked: bool },
     SetSlotLightbarColor { slot: usize, color: RgbColor },
+    PreviewSlotLightbar { slot: usize, color: Option<RgbColor> },
+    ClearSlotLightbarColor { slot: usize },
     UpdateProfile { profile: ProfileConfig },
     DuplicateProfile { source_name: String, new_name: String },
     RenameProfile { old_name: String, new_name: String },
@@ -379,6 +381,15 @@ b = 178
                 permanent: true,
             },
             IpcRequest::SlotDisconnect { slot: 0 },
+            IpcRequest::PreviewSlotLightbar {
+                slot: 0,
+                color: Some(RgbColor::new(255, 40, 12)),
+            },
+            IpcRequest::PreviewSlotLightbar {
+                slot: 0,
+                color: None,
+            },
+            IpcRequest::ClearSlotLightbarColor { slot: 0 },
             IpcRequest::CalibrateGyro { slot: 1 },
             IpcRequest::CheckUpdates,
         ];

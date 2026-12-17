@@ -319,10 +319,8 @@ impl OpenHidDevice {
         if self.write_via_interrupt(report) {
             return true;
         }
-        if self.info.connection == ConnectionType::Bluetooth {
-            return self.write_via_control_transfer(report);
-        }
-        false
+        // Fallback seguro por Control Transfer (`HidD_SetOutputReport`) tanto en BT como en USB.
+        self.write_via_control_transfer(report)
     }
 
     fn write_via_control_transfer(&self, report: &[u8]) -> bool {
